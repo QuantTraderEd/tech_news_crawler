@@ -24,6 +24,8 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from src.services import gcs_upload_json, gcs_download_json
+
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
 
@@ -345,6 +347,22 @@ def test_gcs_client_creation_is_blocked(guard, spies):
     for build in (lambda: storage.Client(), lambda: storage.Client(project="sample-project")):
         with pytest.raises(guard.ExternalAccessBlocked, match="실제 GCS 클라이언트 생성을 막았습니다"):
             build()
+
+    assert spies.reached == []
+    _assert_blocked(guard, guard.KIND_GCS, expected_count=2)
+
+
+def test_repository_gcs_entry_functions_are_blocked(guard, spies, tmp_path):
+    """이 저장소의 GCS 업로드·다운로드 진입 함수도 실제 클라이언트를 만들지 못한다 (로컬 파일은 tmp_path)."""
+    spies.gcs()
+    spies.network()
+    local = tmp_path / "sample_articles.json"
+    local.write_text("[]", encoding="utf-8")
+
+    with pytest.raises(guard.ExternalAccessBlocked):
+        gcs_upload_json.upload_local_file_to_gcs(str(local), date_str="20000101")
+    with pytest.raises(guard.ExternalAccessBlocked):
+        gcs_download_json.download_gcs_to_local("sample_articles.json", date_str="20000101", local_file_path=str(tmp_path))
 
     assert spies.reached == []
     _assert_blocked(guard, guard.KIND_GCS, expected_count=2)
