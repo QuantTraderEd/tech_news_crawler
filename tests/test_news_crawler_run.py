@@ -11,6 +11,7 @@ import pytest
 
 import news_crawler_run as runner
 from src.services import (
+    batch_alert,
     gcs_upload_json,
     news_summarizer,
     gcs_download_json,
@@ -19,6 +20,7 @@ from src.services import (
     news_crawler_etnews,
     news_crawler_thelec,
 )
+from tests.fake_gcs import FakeBucket
 from src.services.gemini_config import GeminiConfigError
 
 PROJECT_DIR = runner.PROJECT_DIR
@@ -554,12 +556,15 @@ def test_only_summary_from_gcs_partial_download_error_summarizes_downloaded_and_
 
 
 def test_only_summary_in_batch_mode_auto_downloads_from_gcs_into_temp_dir(mocker):
-    """배치 모드(CLOUD_RUN_JOB)에서 --only-summary 를 실행하면 --from-gcs 없이도 임시 폴더로 GCS 기사를 받는다."""
+    """배치 모드(CLOUD_RUN_JOB)에서 --only-summary 를 실행하면 잠금 획득 후 --from-gcs 없이도 임시 폴더로 GCS 기사를 받는다."""
+    bucket = FakeBucket()
+    mocker.patch.object(runner, "default_bucket", return_value=bucket)
     seen_dirs = []
 
     def fake_download(*, sources, date_str, local_file_path, **kwargs):
         seen_dirs.append(local_file_path)
         assert os.path.isdir(local_file_path)
+        assert runner.LOCK_BLOB_NAME in bucket.objects  # 실행 중 잠금 보유 확인
         return gcs_download_json.NewsArticlesDownloadResult(
             downloaded_sources=tuple(sources),
             missing_sources=(),
@@ -579,19 +584,155 @@ def test_only_summary_in_batch_mode_auto_downloads_from_gcs_into_temp_dir(mocker
     assert code == 0
     assert len(seen_dirs) == 1
     assert not os.path.exists(seen_dirs[0])  # 배치 임시 폴더 자동 정리 확인
+    assert runner.LOCK_BLOB_NAME not in bucket.objects  # 잠금 정상 해제 확인
 
 
 # ============================================================
-# 배치 모드 vs 수동 모드 종료 코드 · CLI 스모크 검증
+# 배치 모드 잠금 · Mattermost 알림 연계 · 종료 코드 검증
 # ============================================================
 
 def test_batch_mode_returns_exit_1_on_cli_arg_error_and_unexpected_exception(mocker):
-    """배치 모드는 알 수 없는 옵션·잘못된 일자·예기치 않은 예외를 모두 종료 코드 1 로 반환한다."""
+    """배치 모드는 알 수 없는 옵션·잘못된 일자·예기치 않은 예외를 모두 종료 코드 1 로 반환하고 잠금을 해제한다."""
+    bucket = FakeBucket()
+    mocker.patch.object(runner, "default_bucket", return_value=bucket)
+
     assert runner.main(["--unknown-flag"], env={"CLOUD_RUN_JOB": "tech-news-crawler"}) == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+
     assert runner.main(["--date", "invalid"], env={"NEWS_BATCH_MODE": "1"}) == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
 
     mocker.patch.object(runner, "execute", side_effect=RuntimeError("unexpected crash"))
     assert runner.main(["--date", "20261230"], env={"NEWS_BATCH_MODE": "1"}) == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+
+
+def test_batch_mode_dry_run_skips_lock_and_alert_state(mocker):
+    """배치 모드에서 유효한 --dry-run 은 GCS 잠금과 알림 상태 파일에 전혀 접근하지 않고 종료 코드 0 을 반환한다."""
+    mock_bucket = mocker.patch.object(runner, "default_bucket")
+
+    code = runner.main(
+        ["--date", "20261230", "--dry-run"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "MATTERMOST_WEBHOOK_URL": "https://mm.test/hooks/abcdefgh1234"},
+    )
+
+    assert code == 0
+    mock_bucket.assert_not_called()
+
+
+def test_batch_mode_skips_run_with_exit_0_when_lock_is_held(mocker):
+    """다른 실행이 활성 잠금을 쥐고 있으면 수집·요약·알림 없이 종료 코드 0 으로 끝난다."""
+    t0 = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        runner.LOCK_BLOB_NAME,
+        json.dumps({"run_id": "exec-running", "started_at": t0.isoformat(), "token": "tok-1"}),
+        updated=t0,
+    )
+    crawler_calls = _patch_all_crawlers(mocker)
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20261230"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-dup"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0 + dt.timedelta(minutes=5),
+    )
+
+    assert code == 0
+    assert crawler_calls == []
+    assert sent == []
+    assert runner.LOCK_BLOB_NAME in bucket.objects
+
+
+def test_batch_mode_takes_over_stale_lock_and_sends_abnormal_end_and_failure_recovery(mocker):
+    """45분 넘은 잠금을 이어받으면 abnormal_end 알림을 보내고, 실패 후 정상 완료 시 복구 알림까지 연계한다."""
+    t0 = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)
+    t1 = t0 + dt.timedelta(minutes=50)
+    bucket = FakeBucket(clock=lambda: t1)
+    bucket.put(
+        runner.LOCK_BLOB_NAME,
+        json.dumps({"run_id": "exec-crashed", "started_at": t0.isoformat(), "token": "old"}),
+        updated=t0,
+    )
+    _patch_all_crawlers(mocker)
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=1)
+    )
+    sent = []
+
+    # 1) 만료 잠금 이어받기 + 잘못된 인자 -> enabled, abnormal_end, failed 알림 + 종료 코드 1 + 잠금 해제
+    code1 = runner.run_batch(
+        ["--date", "invalid"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-2"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t1,
+    )
+    assert code1 == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert any("[비정상 종료]" in m and "exec-crashed" in m for m in sent)
+    assert any("[실패]" in m and "실행 인자 오류" in m for m in sent)
+
+    # 2) 이어지는 정상 실행 -> recovered 알림 + 종료 코드 0
+    sent.clear()
+    t2 = t1 + dt.timedelta(hours=1)
+    code2 = runner.run_batch(
+        ["--date", "20261230", "--sections", "zdnet_semiconductor"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-3"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t2,
+    )
+    assert code2 == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[복구]" in sent[0]
+
+
+def test_batch_mode_lock_acquire_error_sends_immediate_alert_and_returns_1():
+    """잠금 획득 중 GCS 오류가 나면 수집하지 않고 즉시 실패 알림(send_now) 후 종료 코드 1 을 반환한다."""
+    t0 = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.hooks.append(lambda op, name: (_ for _ in ()).throw(RuntimeError("gcs outage")))
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20261230"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-err"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 1
+    assert len(sent) == 1
+    assert "실행 잠금을 얻지 못했습니다" in sent[0]
+    assert batch_alert.STATE_BLOB not in bucket.objects
+
+
+def test_batch_mode_without_webhook_does_not_create_alert_state_file(mocker):
+    """MATTERMOST_WEBHOOK_URL 미설정 시 배치는 잠금만 사용하고 알림 상태 파일은 만들지 않는다."""
+    t0 = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    _patch_all_crawlers(mocker)
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=1)
+    )
+
+    code = runner.run_batch(
+        ["--date", "20261230", "--sections", "zdnet_semiconductor"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler"},
+        bucket=bucket,
+        now=lambda: t0,
+    )
+
+    assert code == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert batch_alert.STATE_BLOB not in bucket.objects
 
 
 def test_manual_mode_returns_exit_2_on_invalid_date():
@@ -600,7 +741,7 @@ def test_manual_mode_returns_exit_2_on_invalid_date():
 
 
 def test_cli_subprocess_dry_run_and_wrapper_script():
-    """루트 news_crawler_run.py 와 scripts/run_news_batch.sh 가 --dry-run 으로 정상 실행된다."""
+    """루트 news_crawler_run.py 와 scripts/run_news_batch.sh 가 --dry-run 및 수동 인자 오류에서 정상 동작한다."""
     proc = subprocess.run(
         [sys.executable, "news_crawler_run.py", "--date", "20261230", "--dry-run"],
         cwd=PROJECT_DIR,
@@ -620,6 +761,16 @@ def test_cli_subprocess_dry_run_and_wrapper_script():
     assert wrapper_proc.returncode == 0, f"stdout:\n{wrapper_proc.stdout}\nstderr:\n{wrapper_proc.stderr}"
     assert "[드라이런]" in wrapper_proc.stdout
 
+    batch_dry = subprocess.run(
+        [sys.executable, "news_crawler_run.py", "--date", "20261230", "--dry-run"],
+        cwd=PROJECT_DIR,
+        env=dict(os.environ, NEWS_BATCH_MODE="1"),
+        capture_output=True,
+        text=True,
+    )
+    assert batch_dry.returncode == 0, f"stdout:\n{batch_dry.stdout}\nstderr:\n{batch_dry.stderr}"
+    assert "모드=배치" in batch_dry.stdout
+
     bad_manual = subprocess.run(
         [sys.executable, "news_crawler_run.py", "--date", "not-a-date"],
         cwd=PROJECT_DIR,
@@ -627,16 +778,6 @@ def test_cli_subprocess_dry_run_and_wrapper_script():
         text=True,
     )
     assert bad_manual.returncode == 2
-
-    batch_env = dict(os.environ, NEWS_BATCH_MODE="1")
-    bad_batch = subprocess.run(
-        [sys.executable, "news_crawler_run.py", "--date", "not-a-date"],
-        cwd=PROJECT_DIR,
-        env=batch_env,
-        capture_output=True,
-        text=True,
-    )
-    assert bad_batch.returncode == 1
 
 
 def test_end_to_end_local_pipeline_with_real_summarizer_and_atomic_files(tmp_path, mocker):

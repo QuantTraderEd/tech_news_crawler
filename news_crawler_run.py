@@ -17,13 +17,14 @@ Cloud Run Job(tech-news-crawler)의 기본 ENTRYPOINT 이자 로컬 수동 실�
 
 배치 모드 판정:
     환경 변수 CLOUD_RUN_JOB 이 설정되었거나 NEWS_BATCH_MODE=1 이면 배치 모드로 동작합니다.
-    - 배치 모드: 임시 작업 폴더 사용(종료 시 자동 삭제), --only-summary 시 GCS 자동 다운로드,
+    - 배치 모드: GCS 실행 잠금(batch_state/tech_news_crawler.lock) 획득 -> 임시 작업 폴더 사용(종료 시 자동 삭제)
+                 -> --only-summary 시 GCS 자동 다운로드 -> Mattermost 알림·상태 파일 기록 -> 잠금 해제.
                  인자 오류도 종료 코드 1 로 통일해 상위 알림이 처리할 수 있게 합니다.
-    - 수동 모드: 기본 작업 폴더 data/ 유지, 인자 오류 시 종료 코드 2 반환.
+    - 수동 모드: 잠금·알림 미사용, 기본 작업 폴더 data/ 유지, 인자 오류 시 종료 코드 2 반환.
 
 종료 코드:
-    0: 대상 섹션 수집·업로드와 요약 단계가 모두 정상 완료됨 (또는 --dry-run 완료)
-    1: 1개 이상 섹션 수집·업로드·다운로드 실패, 요약 단계 치명 오류, 예기치 않은 예외 (배치 모드는 인자 오류 포함)
+    0: 대상 섹션 수집·업로드와 요약 단계가 모두 정상 완료됨 (또는 --dry-run 완료, 다른 실행이 잠금을 쥐고 있어 건너뜀)
+    1: 1개 이상 섹션 수집·업로드·다운로드 실패, 요약 단계 치명 오류, 잠금 획득 GCS 오류, 예기치 않은 예외 (배치 모드는 인자 오류 포함)
     2: 수동 실행 시 CLI 인자 오류
 """
 import os
@@ -40,6 +41,8 @@ from dataclasses import field, dataclass
 import pytz
 
 from src.services import (
+    run_lock,
+    batch_alert,
     gcs_upload_json,
     news_summarizer,
     gcs_download_json,
@@ -66,9 +69,11 @@ logger.addHandler(stream_log)
 KST = pytz.timezone("Asia/Seoul")
 DATE_FORMAT = "%Y%m%d"
 
-# GCS 저장 위치 (하류 tech_news_search 계약)
+# GCS 저장 위치 (하류 tech_news_search 계약) 및 배치 상태 파일 (news_data/ 밖으로 격리)
 GCS_BUCKET_NAME = "gcs-private-pjt-data"
 GCS_BASE_PATH = "news_data"
+LOCK_BLOB_NAME = run_lock.DEFAULT_LOCK_BLOB
+STATE_BLOB_NAME = batch_alert.STATE_BLOB
 
 # 실행 모드·작업 폴더·Cloud Run 환경 변수
 BATCH_WORK_DIR_ENV = "BATCH_WORK_DIR"
@@ -739,18 +744,99 @@ def execute_batch(
         return RunOutcome(exit_code=1, error=f"예상하지 못한 오류: {error}")
 
 
+def default_bucket():
+    """운영 GCS 버킷을 지연 생성해 돌려줍니다 (실행 잠금과 알림 상태 파일이 공유합니다)."""
+    from google.cloud import storage
+    return storage.Client().bucket(GCS_BUCKET_NAME)
+
+
+def _is_valid_dry_run(argv: list[str] | None, *, batch_mode: bool, now: dt.datetime | None) -> ExecutionPlan | None:
+    """
+    배치 모드에서 --dry-run 인자가 유효하면 실행 계획을 돌려줍니다.
+    인자 오류가 있으면 None 을 돌려줘 정상 배치 실패 경로(알림 포함)를 타게 합니다.
+    """
+    try:
+        args = parse_args(argv, raise_on_error=True)
+        if not args.dry_run:
+            return None
+        return build_plan(args, batch_mode=batch_mode, now=now)
+    except UsageError:
+        return None
+
+
 def run_batch(
     argv: list[str] | None = None,
     *,
     env=None,
-    now: dt.datetime | None = None,
+    bucket=None,
+    send=None,
+    now=None,
+    clock=time.monotonic,
 ) -> int:
-    """배치 모드 진입점 (Stage 4 에서 GCS 실행 잠금 및 Mattermost 알림과 연결됩니다)."""
+    """
+    배치 모드 진입점: GCS 실행 잠금 획득 -> 수집·업로드·요약 -> Mattermost 알림·상태 저장 -> 잠금 해제.
+    유효한 --dry-run 은 잠금·알림·GCS 접근 없이 계획만 출력하고 종료 코드 0 을 반환합니다.
+    """
     active_env = os.environ if env is None else env
+    now_fn = now if callable(now) else ((lambda: now) if now is not None else run_lock.utcnow)
+    started_at = now_fn()
     run_id, attempt = batch_run_id(active_env)
     logger.info(f"[배치 시작] run_id={run_id} attempt={attempt + 1}")
-    outcome = execute_batch(argv, env=active_env, now=now)
-    return outcome.exit_code
+
+    dry_plan = _is_valid_dry_run(argv, batch_mode=True, now=started_at)
+    if dry_plan is not None:
+        log_execution_plan(dry_plan, env=active_env)
+        return 0
+
+    try:
+        active_bucket = bucket if bucket is not None else default_bucket()
+        lock = run_lock.GcsRunLock(
+            active_bucket,
+            blob_name=LOCK_BLOB_NAME,
+            run_id=run_id,
+            started_at=started_at,
+            clock=now_fn,
+        )
+        acquired = lock.acquire()
+    except Exception as exc:
+        message = f"실행 잠금을 얻지 못했습니다: {_format_error(exc)}"
+        logger.error(f"[실행 잠금] {message} 수집을 시작하지 않습니다.")
+        webhook_url = (active_env.get(batch_alert.WEBHOOK_ENV) or "").strip()
+        active_send = send if send is not None else (batch_alert.make_sender(webhook_url) if webhook_url else None)
+        if active_send is not None:
+            lock_run = batch_alert.describe_run(
+                run_id,
+                started_at,
+                RunOutcome(exit_code=1, error=message),
+                attempt=attempt,
+                webhook_url=webhook_url,
+            )
+            batch_alert.send_now(lock_run, active_send)
+        return 1
+
+    if not acquired.acquired:
+        holder = acquired.holder
+        detail = f" (잠금 보유: run_id={holder.run_id}, started_at={holder.started_at})" if holder else ""
+        logger.warning(f"[실행 잠금] 다른 배치가 실행 중이므로 이번 실행은 건너뛰고 정상 종료합니다.{detail}")
+        return 0
+
+    try:
+        outcome = execute_batch(argv, env=active_env, now=started_at)
+        batch_alert.notify_batch_run(
+            run_id,
+            started_at,
+            outcome,
+            attempt=attempt,
+            taken_over=acquired.taken_over,
+            env=active_env,
+            bucket=active_bucket,
+            send=send,
+            now=now_fn,
+            clock=clock,
+        )
+        return outcome.exit_code
+    finally:
+        lock.release()
 
 
 def main(argv: list[str] | None = None, *, env=None) -> int:
