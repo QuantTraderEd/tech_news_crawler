@@ -1,0 +1,9 @@
+[project]
+name = "tech-news-crawler"
+version = "1.0.0"
+description = "국내 테크 뉴스(ZDNet Korea, 디일렉, ETNews) 수집 및 Gemini 요약 배치 (Cloud Run Job)"
+requires-python = ">=3.14"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
