@@ -1,0 +1,6 @@
+requests==2.34.2
+fake_useragent==2.2.0
+beautifulsoup4==4.12.3
+google-genai==3.9.0
+pytz==2026.2
+google-cloud-storage==3.1.0
