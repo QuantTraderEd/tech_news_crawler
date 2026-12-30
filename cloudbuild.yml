@@ -1,0 +1,126 @@
+# 국내 테크 뉴스 수집·요약 배치(Cloud Run Job: tech-news-crawler)의 빌드·테스트·푸시·배포 파이프라인
+#
+# 실행 경로
+#   - 트리거(자동): trigger-tech-news-crawler — GitHub main 브랜치 push (리전 asia-northeast3, 빌드 계정 sa-pvt-pjt-cloudbuild)
+#   - 수동 제출:    gcloud builds submit --config=cloudbuild.yml --region=asia-northeast3 .
+#
+# 파이프라인: Build -> Test(ruff + pytest) -> Push(불변 태그 + latest) -> Deploy(불변 태그)
+#   - 린트나 단위 테스트가 실패하면 Push·Deploy 를 진행하지 않아 기존 운영 이미지가 그대로 유지됩니다.
+#   - 불변 이미지 태그 우선순위: _IMAGE_TAG(직접 지정 시) > $SHORT_SHA(트리거) > manual-$BUILD_ID(수동 제출).
+#     Build 단계가 .cloudbuild-image-tag 에 기록하고 Push/Deploy 단계가 읽습니다.
+#   - 롤백: gcloud run jobs update tech-news-crawler --region=asia-northeast3 --image=<IMAGE>:<이전_SHORT_SHA>
+#   - 작업 설정(실행 계정, 리소스, 재시도, 비밀 연결)은 Deploy 단계에 선언적으로 관리합니다.
+#
+# 주의: bash 변수는 Cloud Build 치환($VAR)과 겹치지 않도록 $$VAR 로 표기합니다.
+
+steps:
+  # 1. 불변 태그 결정 및 런타임 이미지 빌드 (불변 태그 + latest + Test 전용 로컬 태그)
+  - id: Build
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        IMAGE_TAG="$_IMAGE_TAG"
+        if [ -z "$${IMAGE_TAG}" ]; then
+          IMAGE_TAG="$SHORT_SHA"
+        fi
+        if [ -z "$${IMAGE_TAG}" ]; then
+          IMAGE_TAG="manual-$BUILD_ID"
+        fi
+        TAG_PATTERN='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$$'
+        if [ "$${IMAGE_TAG}" = latest ] || ! [[ "$${IMAGE_TAG}" =~ $${TAG_PATTERN} ]]; then
+          echo "유효한 불변 이미지 태그를 정할 수 없습니다: '$${IMAGE_TAG}' (latest 와 빈 값은 쓸 수 없음)" >&2
+          exit 1
+        fi
+        printf '%s\n' "$${IMAGE_TAG}" > .cloudbuild-image-tag
+
+        IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}"
+        echo "image tag: $${IMAGE_TAG}"
+        docker build \
+          -t "$${IMAGE}:$${IMAGE_TAG}" \
+          -t "$${IMAGE}:latest" \
+          -t "${_IMAGE_NAME}:ci-$BUILD_ID" .
+
+  # 2. 빌드된 런타임 이미지 안에서 린트(ruff)와 전체 단위 테스트(pytest) 실행
+  #    개발 도구(ruff, pytest, pytest-mock)는 운영 이미지에 포함하지 않고 이 스텝의 /tmp/ci-deps 에만 임시 설치합니다.
+  #    pytest 는 운영과 동일한 비루트 사용자(app)로 실행하고, tests/conftest.py 가 네트워크·GCS·data/ 쓰기를 차단합니다.
+  - id: Test
+    name: ${_IMAGE_NAME}:ci-$BUILD_ID
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
+          --target /tmp/ci-deps \
+          "ruff==${_RUFF_VERSION}" \
+          "pytest==${_PYTEST_VERSION}" \
+          "pytest-mock==${_PYTEST_MOCK_VERSION}"
+        chmod -R a+rX /tmp/ci-deps
+        echo "[Test] ruff check"
+        /tmp/ci-deps/bin/ruff check --no-cache --select E,F,I,W --ignore E501 \
+          --line-length 120 --target-version py314 .
+        echo "[Test] pytest"
+        if [ "$$(id -u)" = 0 ]; then
+          runuser -u app -- env PYTHONPATH=/app:/tmp/ci-deps python -m pytest -q -p no:cacheprovider
+        else
+          PYTHONPATH=/app:/tmp/ci-deps python -m pytest -q -p no:cacheprovider
+        fi
+
+  # 3. Artifact Registry 푸시: 불변 태그를 먼저 올린 뒤 latest 를 갱신합니다.
+  - id: Push
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        IMAGE_TAG="$$(cat .cloudbuild-image-tag)"
+        IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}"
+        docker push "$${IMAGE}:$${IMAGE_TAG}"
+        docker push "$${IMAGE}:latest"
+
+  # 4. Cloud Run Job 배포: 이번 빌드의 불변 태그와 확정 리소스·비밀 설정으로 배포합니다.
+  #    배포 전 실행 계정(sa-pvt-pjt-cloudrun-tncrawl)에 버킷(roles/storage.objectUser)과
+  #    두 비밀(gemini-api-key, tech-news-crawler-mattermost-webhook-url)의 secretAccessor 권한이 필요합니다.
+  - id: Deploy
+    name: gcr.io/cloud-builders/gcloud
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        IMAGE_TAG="$$(cat .cloudbuild-image-tag)"
+        echo "deploy image tag: $${IMAGE_TAG}"
+        gcloud run jobs deploy "${_JOB_NAME}" \
+          --image="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}:$${IMAGE_TAG}" \
+          --region="${_REGION}" \
+          --service-account="${_SERVICE_ACCOUNT}@$PROJECT_ID.iam.gserviceaccount.com" \
+          --tasks=1 \
+          --parallelism=1 \
+          --max-retries=0 \
+          --task-timeout=30m \
+          --cpu=1 \
+          --memory=2Gi \
+          --set-secrets=GEMINI_API_KEY=gemini-api-key:latest,MATTERMOST_WEBHOOK_URL=tech-news-crawler-mattermost-webhook-url:latest
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}:latest
+
+substitutions:
+  _REGION: asia-northeast3
+  _REPO_NAME: gar-pvt-pjt-repository
+  _IMAGE_NAME: tech-news-crawler
+  _JOB_NAME: tech-news-crawler
+  _SERVICE_ACCOUNT: sa-pvt-pjt-cloudrun-tncrawl
+  _IMAGE_TAG: '' # 불변 이미지 태그 직접 지정(선택). 비우면 $SHORT_SHA -> manual-$BUILD_ID
+  _RUFF_VERSION: '0.11.11'
+  _PYTEST_VERSION: '9.2.0'
+  _PYTEST_MOCK_VERSION: '3.17.0'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 1200s
