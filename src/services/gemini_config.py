@@ -1,3 +1,4 @@
+import os
 import json
 import logging
 
@@ -8,14 +9,19 @@ logger = logging.getLogger(__name__)
 
 
 class GeminiConfigError(RuntimeError):
-    """Gemini API 설정 파일(config.json) 또는 API 키가 없거나 올바르지 않을 때 발생합니다."""
+    """Gemini API 환경 변수(GEMINI_API_KEY)와 설정 파일(config.json) 모두 없거나 키가 올바르지 않을 때 발생합니다."""
 
 
-def load_gemini_api_key(config_path: str, log: logging.Logger = None) -> str:
+def load_gemini_api_key(config_path: str | None = None, log: logging.Logger | None = None) -> str:
     """
-    지정한 config.json 파일에서 GEMINI_API_KEY 문자열을 읽어 반환합니다 (UTF-8 및 UTF-8 BOM 지원).
+    Gemini API 키를 환경 변수 우선, 로컬 config.json 폴백 순서로 읽어 반환합니다 (UTF-8 및 UTF-8 BOM 지원).
 
-    검증 규칙:
+    조회 우선순위:
+      1. 환경 변수 GEMINI_API_KEY (앞뒤 공백 제거 후 비어 있지 않으면 파일 열기 없이 즉시 반환)
+      2. config_path 로 지정한 config.json 의 'GEMINI_API_KEY' 키
+
+    검증 규칙 (환경 변수가 비어 있어 config.json 폴백으로 내려온 경우):
+      - config_path 가 None -> ERROR 로그 후 GeminiConfigError
       - 파일 없음·읽기 오류(OSError) -> ERROR 로그 후 GeminiConfigError
       - UTF-8 디코딩 오류(UnicodeDecodeError) -> ERROR 로그 후 GeminiConfigError (원시 바이트 체이닝 차단)
       - JSON 파싱 오류(json.JSONDecodeError) -> ERROR 로그 후 GeminiConfigError (원문 체이닝 차단, 위치만 기록)
@@ -24,6 +30,18 @@ def load_gemini_api_key(config_path: str, log: logging.Logger = None) -> str:
       - 정상 문자열이면 앞뒤 공백을 제거(strip)해 반환. 오류 메시지·로그에는 파일 경로만 적고 키 값은 넣지 않는다.
     """
     active_log = log if log is not None else logger
+
+    env_api_key = os.environ.get(GEMINI_API_KEY_FIELD)
+    if isinstance(env_api_key, str) and env_api_key.strip():
+        return env_api_key.strip()
+
+    if config_path is None:
+        msg = (
+            f"오류: 환경 변수 '{GEMINI_API_KEY_FIELD}'가 설정되지 않았고 "
+            "설정 파일 경로도 지정되지 않았습니다."
+        )
+        active_log.error(msg)
+        raise GeminiConfigError(msg)
 
     try:
         with open(config_path, "r", encoding="utf-8-sig") as config_file:

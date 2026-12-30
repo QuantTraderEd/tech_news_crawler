@@ -1,6 +1,7 @@
 import os
+import json
 import datetime as dt
-from unittest.mock import MagicMock, call, patch, mock_open
+from unittest.mock import MagicMock, call, patch
 
 import pytz
 import pytest
@@ -298,26 +299,31 @@ def test_fetch_article_content_retries_after_timeout(mock_get, crawler):
     assert mock_get.call_count == 2
     assert content == "Body text."
 
-@patch('src.services.news_crawler_zdnet.json.dump')
-@patch('src.services.news_crawler_zdnet.open', new_callable=mock_open)
 @patch('src.services.news_crawler_zdnet.requests.get')
-def test_main_does_not_exit_when_list_page_times_out(mock_get, mock_file_open, mock_json_dump, mock_user_agent):
-    """목록 페이지가 계속 타임아웃 나도 main 은 sys.exit 하지 않고 빈 목록을 저장해야 한다."""
+def test_main_does_not_exit_when_list_page_times_out(mock_get, mock_user_agent, tmp_path):
+    """목록 페이지가 계속 타임아웃 나도 main 은 예외나 sys.exit 없이 빈 목록을 저장해야 한다."""
     mock_get.side_effect = requests.exceptions.ReadTimeout("read timed out")
 
-    zdnet_main(target_section="반도체", base_ymd="20250628")  # SystemExit 이 나면 테스트 실패
+    result = zdnet_main(target_section="반도체", base_ymd="20250628", data_dir=str(tmp_path))
 
-    mock_json_dump.assert_called_once()
-    assert mock_json_dump.call_args.args[0] == []
+    saved_path = tmp_path / "zdnet_semiconductor_articles.json"
+    assert json.loads(saved_path.read_text(encoding="utf-8")) == []
+    assert result == news_crawler_common.SectionCollectResult(
+        media="zdnet",
+        section="반도체",
+        section_en="semiconductor",
+        file_name="zdnet_semiconductor_articles.json",
+        file_path=str(saved_path),
+        article_count=0,
+        empty_content_count=0,
+    )
 
 # --- Test Cases for main Function ---
 
 @patch('src.services.news_crawler_zdnet.NewsCrawler_ZDNet')
-@patch('src.services.news_crawler_zdnet.open', new_callable=mock_open)
-@patch('src.services.news_crawler_zdnet.json.dump')
-def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_agent):
-    """Test the main function's success path."""
-    # Mock crawler instance and its methods
+@patch('src.services.news_crawler_common.write_json_atomic')
+def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
+    """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고 SectionCollectResult 를 반환한다."""
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
@@ -325,44 +331,45 @@ def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_age
     mock_crawler_instance.fetch_article_content.return_value = "Full article content."
     MockCrawler.return_value = mock_crawler_instance
 
-    # Run the main function
-    zdnet_main(target_section="반도체", base_ymd="20240101")
+    result = zdnet_main(target_section="반도체", base_ymd="20240101")
 
-    # Assertions
     MockCrawler.assert_called_once_with("https://zdnet.co.kr/news/?lstcode=0050")
     mock_crawler_instance.set_target_date_range.assert_called_once()
     mock_crawler_instance.fetch_articles.assert_called_once()
     mock_crawler_instance.fetch_article_content.assert_called_once_with('http://fake.url')
 
-    # Check file writing
-    expected_filepath = os.path.join(pjt_home_path, 'data/zdnet_semiconductor_articles.json')
-    mock_file_open.assert_called_once_with(expected_filepath, 'w', encoding='utf-8')
-
-    # Check that json.dump was called with the updated content
+    expected_filepath = os.path.join(pjt_home_path, 'data', 'zdnet_semiconductor_articles.json')
     expected_data = [{'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': 'Full article content.'}]
-    mock_json_dump.assert_called_once_with(expected_data, mock_file_open(), ensure_ascii=False, indent=2)
+    mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
+    assert result == news_crawler_common.SectionCollectResult(
+        media="zdnet",
+        section="반도체",
+        section_en="semiconductor",
+        file_name="zdnet_semiconductor_articles.json",
+        file_path=expected_filepath,
+        article_count=1,
+        empty_content_count=0,
+    )
 
 @patch('src.services.news_crawler_zdnet.NewsCrawler_ZDNet')
 @patch('sys.exit')
 def test_main_exception(mock_exit, MockCrawler, mock_user_agent):
-    """Test the main function's exception handling."""
-    # Configure the mock crawler's method to raise an exception
+    """서비스 main() 은 예외 발생 시 sys.exit(1) 하지 않고 호출자로 예외를 그대로 전파한다."""
     mock_crawler_instance = MagicMock()
-    mock_crawler_instance.fetch_articles.side_effect = Exception("Test exception")
+    mock_crawler_instance.fetch_articles.side_effect = RuntimeError("Test exception")
     MockCrawler.return_value = mock_crawler_instance
 
-    # Run main and assert that sys.exit(1) is called
-    zdnet_main(target_section="반도체", base_ymd="20240101")
-    mock_exit.assert_called_once_with(1)
+    with pytest.raises(RuntimeError, match="Test exception"):
+        zdnet_main(target_section="반도체", base_ymd="20240101")
 
-@patch('src.services.news_crawler_zdnet.json.dump')
-@patch('src.services.news_crawler_zdnet.open', new_callable=mock_open)
+    mock_exit.assert_not_called()
+
 @patch('src.services.news_crawler_zdnet.requests.get')
-def test_main_continues_when_one_article_fetch_fails(mock_get, mock_file_open, mock_json_dump, mock_user_agent):
+def test_main_continues_when_one_article_fetch_fails(mock_get, mock_user_agent, tmp_path):
     """기사 한 건의 본문 요청이 HTTPError 여도 main 은 종료하지 않고 두 기사를 모두 저장해야 한다.
 
     크롤러 클래스는 목 처리하지 않아 fetch_article_content 가 실제로 실행된다.
-    requests.get 과 파일 쓰기(open, json.dump)만 목 처리한다.
+    requests.get 만 목 처리하고 실제 파일 저장은 tmp_path(data_dir)로 수행한다.
     """
     list_html = """
     <html><body>
@@ -398,34 +405,32 @@ def test_main_continues_when_one_article_fetch_fails(mock_get, mock_file_open, m
 
     mock_get.side_effect = fake_get
 
-    zdnet_main(target_section="반도체", base_ymd="20250628")  # SystemExit 이 나면 테스트 실패
+    result = zdnet_main(target_section="반도체", base_ymd="20250628", data_dir=str(tmp_path))
 
-    expected_filepath = os.path.join(pjt_home_path, 'data/zdnet_semiconductor_articles.json')
-    mock_file_open.assert_called_once_with(expected_filepath, 'w', encoding='utf-8')
-    mock_json_dump.assert_called_once()
-    saved_articles = mock_json_dump.call_args.args[0]
+    saved_path = tmp_path / 'zdnet_semiconductor_articles.json'
+    saved_articles = json.loads(saved_path.read_text(encoding='utf-8'))
     assert [a['url'] for a in saved_articles] == [failing_url, good_url]
     assert saved_articles[0]['content'] == REQUEST_ERROR_MESSAGE
     assert saved_articles[1]['content'] == "Good body text."
+    assert result.article_count == 2
+    assert result.file_path == str(saved_path)
 
-def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent):
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent, tmp_path):
     """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다."""
-    from src.services import news_crawler_zdnet
     content = "A" * 100 + "B" * 150
     MockCrawler = mocker.patch('src.services.news_crawler_zdnet.NewsCrawler_ZDNet')
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
     MockCrawler.return_value.fetch_article_content.return_value = content
-    mocker.patch('src.services.news_crawler_zdnet.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_zdnet.json.dump')
     caplog.set_level("INFO", logger=news_crawler_zdnet.logger.name)
 
-    zdnet_main(target_section="반도체", base_ymd="20240101")
+    zdnet_main(target_section="반도체", base_ymd="20240101", data_dir=str(tmp_path))
 
     snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
     assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
-    assert mock_json_dump.call_args.args[0][0]['content'] == content
+    saved = json.loads((tmp_path / "zdnet_semiconductor_articles.json").read_text(encoding="utf-8"))
+    assert saved[0]['content'] == content
 
 # --- I3-2 단계 3: 공통 도우미 ---
 # 화면은 ZDNet 실제 화면의 태그·id·class 구조만 옮기고 글은 지어낸 것이다.
@@ -752,14 +757,11 @@ def test_http_404_does_not_block_article_requests(mock_get, crawler):
 # --- Z-10: main 의 저장 항목과 수집 집계 로그 ---
 
 @pytest.fixture
-def run_main(mocker, mock_user_agent):
-    """파일 쓰기를 대역으로 바꾸고 main("반도체", "20261224") 를 부른 뒤 저장하려던 항목을 돌려준다."""
-    mocker.patch('src.services.news_crawler_zdnet.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_zdnet.json.dump')
-
+def run_main(tmp_path, mock_user_agent):
+    """임시 폴더(data_dir)로 main("반도체", "20261224") 를 부른 뒤 저장된 JSON 항목을 돌려준다."""
     def run():
-        zdnet_main(target_section="반도체", base_ymd="20261224")
-        return mock_json_dump.call_args.args[0]
+        result = zdnet_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+        return json.loads((tmp_path / result.file_name).read_text(encoding="utf-8"))
     return run
 
 def test_main_saves_author_and_logs_summary(mock_get, run_main, crawler_log):

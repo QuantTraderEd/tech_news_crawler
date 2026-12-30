@@ -1,7 +1,6 @@
 import os
 import re
 import sys
-import json
 import logging
 import datetime as dt
 import traceback
@@ -286,11 +285,18 @@ class ThelecNewsCrawler:
             return f"파싱 오류: {e}"
 
 
-def main(target_section: str, base_ymd: str):
+def main(
+    target_section: str,
+    base_ymd: str,
+    data_dir: str | None = None,
+) -> news_crawler_common.SectionCollectResult:
     """
-    thelec 뉴스 수집 메인 배치 함수
+    thelec 뉴스 수집 메인 배치 함수.
+    예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파해 상위 배치의 부분 실패 격리를 지원합니다.
     :param str target_section: 뉴스 수집 대상 색션 (반도체, 배터리, 방산에너지)
     :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전전일 00:00 ~ 당일 24:00 (달력 3일)
+    :param str | None data_dir: 출력 JSON 저장 디렉토리 (None 이면 기본 {pjt_home_path}/data)
+    :return: SectionCollectResult 수집 결과 객체
     """
 
     section_url_dict = {
@@ -305,45 +311,49 @@ def main(target_section: str, base_ymd: str):
         "방산에너지": "defense_energy",
     }
 
-    try:
-        target_section_en = target_section_en_dict[target_section]
+    target_section_en = target_section_en_dict[target_section]
+    THELEC_URL = section_url_dict[target_section]
 
-        THELEC_URL = section_url_dict[target_section]
+    end_date = dt.datetime.strptime(base_ymd, "%Y%m%d")
+    end_date = kst_timezone.localize(end_date) + dt.timedelta(hours=24)
+    start_date = end_date - dt.timedelta(days=3)
 
-        end_date = dt.datetime.strptime(base_ymd, "%Y%m%d")
-        end_date = kst_timezone.localize(end_date) + dt.timedelta(hours=24)
-        start_date = end_date - dt.timedelta(days=3)
+    # 타겟 섹션만 크롤링하도록 설정
+    crawler = ThelecNewsCrawler(THELEC_URL, target_section=target_section)
+    crawler.set_target_date_range(start_date, end_date)
 
-        # 타겟 섹션만 크롤링하도록 설정
-        crawler = ThelecNewsCrawler(THELEC_URL, target_section=target_section)
-        crawler.set_target_date_range(start_date, end_date)
+    logger.info(f"--- Fetching recent {target_section_en} articles from {THELEC_URL} ---")
+    articles = crawler.fetch_articles(pages=THELEC_MAX_PAGES)
 
-        logger.info(f"--- Fetching recent {target_section_en} articles from {THELEC_URL} ---")
-        articles = crawler.fetch_articles(pages=THELEC_MAX_PAGES)
+    if articles:
+        logger.info(f"Found {len(articles)} recent {target_section_en} articles.")
+        for i, article in enumerate(articles):
+            logger.info(f"\n--- Article {i + 1} ---")
+            logger.info(f"Title: {article['title']}")
+            logger.info(f"URL: {article['url']}")
+            logger.info(f"Published Date: {article['published_date']}")
 
-        if articles:
-            logger.info(f"Found {len(articles)} recent {target_section_en} articles.")
-            for i, article in enumerate(articles):
-                logger.info(f"\n--- Article {i + 1} ---")
-                logger.info(f"Title: {article['title']}")
-                logger.info(f"URL: {article['url']}")
-                logger.info(f"Published Date: {article['published_date']}")
+            content = crawler.fetch_article_content(article['url'])
+            logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
+            article['content'] = content
 
-                content = crawler.fetch_article_content(article['url'])
-                logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
-                article['content'] = content
+    # 뉴스 데이터 json 파일로 원자적 저장
+    output_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
+    file_name = f"thelec_{target_section_en}_articles.json"
+    output_path = os.path.join(output_dir, file_name)
+    news_crawler_common.write_json_atomic(output_path, articles, indent=2)
+    logger.info(f"Articles saved to {file_name}")
+    empty_count = news_crawler_common.log_collect_summary(logger, file_name, articles)
 
-        # 뉴스 데이터 json 파일로 저장
-        file_name = f'thelec_{target_section_en}_articles.json'
-        with open(f'{pjt_home_path}/data/{file_name}', 'w', encoding='utf-8') as f:
-            json.dump(articles, f, ensure_ascii=False, indent=2)
-        logger.info(f"Articles saved to {file_name}")
-        news_crawler_common.log_collect_summary(logger, file_name, articles)
-
-    except Exception:
-        err_msg = traceback.format_exc()
-        logger.error(err_msg)
-        sys.exit(1)
+    return news_crawler_common.SectionCollectResult(
+        media="thelec",
+        section=target_section,
+        section_en=target_section_en,
+        file_name=file_name,
+        file_path=output_path,
+        article_count=len(articles),
+        empty_content_count=empty_count,
+    )
 
 
 if __name__ == "__main__":
@@ -373,6 +383,13 @@ if __name__ == "__main__":
         nargs='?'
     )
 
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="출력 JSON 저장 디렉토리 (미입력 시 기본 data/ 폴더)",
+    )
+
     args = parser.parse_args()
 
     # base_ymd 유효성 검증
@@ -381,5 +398,9 @@ if __name__ == "__main__":
     except ValueError:
         parser.error(f"잘못된 날짜 형식입니다: {args.base_ymd}. yyyymmdd 형식으로 입력해주세요.")
 
-    main(target_section=args.target_section, base_ymd=args.base_ymd)
+    try:
+        main(target_section=args.target_section, base_ymd=args.base_ymd, data_dir=args.data_dir)
+    except Exception:
+        logger.error(traceback.format_exc())
+        sys.exit(1)
 

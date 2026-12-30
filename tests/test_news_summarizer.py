@@ -629,7 +629,7 @@ def main_env(tmp_path, monkeypatch, mocker, reuse_source):
 
     for source in NEWS_SOURCES:
         set_articles(source, [])
-    upload = mocker.patch.object(news_summarizer.gcs_upload_json, "upload_local_file_to_gcs")
+    upload = mocker.patch.object(news_summarizer.gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
     return set_articles, data_dir / "summarized_news.json", upload
 
 
@@ -1064,15 +1064,14 @@ def test_summarize_news_propagates_gemini_config_error(tmp_path, monkeypatch, co
 
 
 def test_main_aborts_safely_on_config_error_without_saving_or_uploading(main_env, monkeypatch):
-    """기사가 1건 이상 있고 config.json 이 없으면 main() 이 SystemExit(1) 로 종료하며 저장·업로드를 하지 않는다."""
+    """기사가 1건 이상 있고 환경 변수·config.json 이 모두 없으면 GeminiConfigError 를 전파하며 저장·업로드를 하지 않는다."""
     set_articles, output_path, upload = main_env
     monkeypatch.setattr(news_summarizer, "client", None)
     set_articles("zdnet_semiconductor", [_article("기사", "https://zdnet.co.kr/a")])
 
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(GeminiConfigError):
         news_summarizer.main("20250628")
 
-    assert exc_info.value.code == 1
     assert not output_path.exists()
     upload.assert_not_called()
 
@@ -1461,19 +1460,22 @@ def test_main_does_not_read_removed_thelec_automotive_file(main_env, mock_models
 
 
 @pytest.mark.parametrize("missing", ["zdnet_semiconductor", "thelec_battery", "thelec_defense_energy"])
-def test_main_exits_when_article_file_is_missing(main_env, mock_models, missing):
-    """기사 파일이 하나라도 없으면 SystemExit(1) 로 끝나고 저장·업로드를 하지 않는다."""
+def test_main_skips_missing_article_file_with_warning_and_summarizes_remaining(main_env, mock_models, caplog, missing):
+    """일부 섹션 기사 파일이 없더라도 WARNING 을 남기고 나머지 섹션을 요약·저장·업로드하며 missing_sources 에 기록한다."""
     set_articles, output_path, upload = main_env
     set_articles("zdnet_computing", [_article("기사", ARTICLE_URL)])
     mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
     (output_path.parent / f"{missing}_articles.json").unlink()
+    caplog.set_level(logging.WARNING, logger=news_summarizer.logger.name)
 
-    with pytest.raises(SystemExit) as exc_info:
-        news_summarizer.main("20250628")
+    result = news_summarizer.main("20250628")
 
-    assert exc_info.value.code == 1
-    assert not output_path.exists()
-    upload.assert_not_called()
+    assert result.missing_sources == (missing,)
+    assert result.output_path == str(output_path)
+    assert result.counts["summarized"] == 1
+    assert any(missing in msg for _, msg in _logged(caplog, logging.WARNING))
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [_result("기사", ARTICLE_URL)]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
 
 
 def test_main_removes_duplicate_url_across_sections(main_env, mock_models):
@@ -1506,7 +1508,12 @@ def test_main_logs_section_counts_and_totals(main_env, mock_models, caplog):
         return [entry for entry in _logged(caplog) if entry[1].startswith("뉴스 요약 집계")]
 
     totals_at_upload = []
-    upload.side_effect = lambda **kwargs: totals_at_upload.append(totals())
+
+    def record_upload(**kwargs):
+        totals_at_upload.append(totals())
+        return 0
+
+    upload.side_effect = record_upload
 
     news_summarizer.main("20250628")
 
@@ -1979,3 +1986,118 @@ def test_crawler_failure_content_is_not_usable(mocker, crawler_class, http, expe
 
     assert content == expected  # 의도한 실패 경로를 탔는지 확인
     assert news_summarizer.has_usable_content(content) is False
+
+
+# --- Stage 2 리팩토링: data_dir·부분 누락 보호·업로드 반환값 검증·SummaryRunResult·환경 변수 ---
+
+def test_main_raises_when_all_article_files_missing_without_overwriting_existing_summary(
+    main_env, reuse_source, mock_models
+):
+    """모든 대상 기사 파일이 누락되면 기존 summarized_news.json 을 덮어쓰지 않고 RuntimeError 를 올린다."""
+    _, output_path, upload = main_env
+    for source in NEWS_SOURCES:
+        (output_path.parent / f"{source}_articles.json").unlink()
+    existing_payload = json.dumps([_result("기존 정상 기사", "https://example.com/keep")], ensure_ascii=False)
+    output_path.write_text(existing_payload, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="기사 JSON 파일이 하나도 없습니다"):
+        news_summarizer.main("20250628")
+
+    assert output_path.read_text(encoding="utf-8") == existing_payload
+    assert reuse_source.calls == []
+    mock_models.generate_content.assert_not_called()
+    upload.assert_not_called()
+
+
+def test_main_raises_on_empty_sources_list(main_env, mock_models):
+    """요약 대상 소스 목록이 비어 있으면 ValueError 를 올린다."""
+    _, output_path, upload = main_env
+    with pytest.raises(ValueError, match="비어 있습니다"):
+        news_summarizer.main("20250628", sources=[])
+
+    assert not output_path.exists()
+    upload.assert_not_called()
+
+
+def test_main_raises_when_article_file_is_not_json_list(main_env, mock_models):
+    """기사 JSON 파일 최상위가 list 가 아니면 저장·업로드 없이 ValueError 를 올린다."""
+    _, output_path, upload = main_env
+    (output_path.parent / "zdnet_semiconductor_articles.json").write_text('{"bad": 1}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="목록\\(list\\)"):
+        news_summarizer.main("20250628")
+
+    assert not output_path.exists()
+    upload.assert_not_called()
+
+
+def test_main_supports_custom_data_dir_sources_and_no_upload_gcs(tmp_path, reuse_source, mock_models, mocker):
+    """data_dir·sources·upload_gcs=False 를 직접 지정해 실행하고 SummaryRunResult 를 돌려받는다."""
+    work_dir = tmp_path / "custom_work"
+    work_dir.mkdir()
+    (work_dir / "zdnet_semiconductor_articles.json").write_text(
+        json.dumps([
+            _article("성공 기사", "https://zdnet.co.kr/ok", published_date="2025-06-28"),
+            _article("실패 기사", "https://zdnet.co.kr/fail", published_date="2025-06-27"),
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    upload = mocker.patch.object(news_summarizer.gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mock_models.generate_content.side_effect = [_ok_response(BULLET_SUMMARY), RuntimeError("quota")]
+
+    result = news_summarizer.main(
+        "20250628",
+        data_dir=str(work_dir),
+        sources=["zdnet_semiconductor", "thelec_battery"],
+        upload_gcs=False,
+    )
+
+    assert isinstance(result, news_summarizer.SummaryRunResult)
+    assert result.output_path == str(work_dir / "summarized_news.json")
+    assert result.missing_sources == ("thelec_battery",)
+    assert result.failed_urls == ("https://zdnet.co.kr/fail",)
+    assert result.counts["read"] == 2
+    assert result.counts["summarized"] == 1
+    assert result.counts["failed"] == 1
+    upload.assert_not_called()
+    assert len(json.loads((work_dir / "summarized_news.json").read_text(encoding="utf-8"))) == 2
+
+
+@pytest.mark.parametrize("upload_ret", [1, 2], ids=["missing_local", "bucket_error"])
+def test_main_raises_when_gcs_upload_returns_nonzero(main_env, mock_models, upload_ret):
+    """upload_local_file_to_gcs() 가 0 이 아닌 반환 코드를 돌려주면 RuntimeError 를 올린다."""
+    set_articles, _, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사", ARTICLE_URL)])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    upload.return_value = upload_ret
+
+    with pytest.raises(RuntimeError, match=f"ret={upload_ret}"):
+        news_summarizer.main("20250628")
+
+
+def test_get_gemini_client_uses_env_var_without_config_json(tmp_path, monkeypatch):
+    """config.json 이 없어도 GEMINI_API_KEY 환경 변수로 지연 클라이언트를 생성한다."""
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+    monkeypatch.setenv("GEMINI_API_KEY", "  env-only-key  ")
+
+    created_keys = []
+    monkeypatch.setattr(news_summarizer.genai, "Client", lambda api_key: created_keys.append(api_key) or object())
+
+    client_obj = news_summarizer.get_gemini_client()
+    assert client_obj is not None
+    assert created_keys == ["env-only-key"]
+
+
+def test_cli_exits_with_code_1_when_all_article_files_missing(tmp_path):
+    """단독 CLI(__main__)로 실행할 때 main() 예외가 나면 종료 코드 1 로 종료한다."""
+    empty_dir = tmp_path / "empty_data"
+    empty_dir.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.services.news_summarizer", "20261230", "--data-dir", str(empty_dir), "--no-upload-gcs"],
+        cwd=pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "기사 JSON 파일이 하나도 없습니다" in proc.stdout or "기사 JSON 파일이 하나도 없습니다" in proc.stderr

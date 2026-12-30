@@ -186,3 +186,86 @@ def test_download_bytes_with_generation_propagates_gcs_errors(mock_storage, fail
         gcs_download_json.download_bytes_with_generation('x.json', date_str='20261115')
 
     assert exc_info.value is error
+
+
+# --- download_news_articles_to_local (--only-summary GCS 기사 일괄 다운로드) ---
+
+def test_download_news_articles_to_local_all_succeed(mocker, tmp_path):
+    """지정한 모든 섹션 파일이 GCS 에 있으면 모두 내려받고 downloaded_sources 에 순서대로 기록한다."""
+    mock_dl = mocker.patch.object(gcs_download_json, "download_gcs_to_local", return_value=0)
+    sources = ["zdnet_semiconductor", "thelec_battery", "etnews_it"]
+
+    result = gcs_download_json.download_news_articles_to_local(
+        sources=sources,
+        date_str="20261230",
+        local_file_path=str(tmp_path),
+        bucket_name="custom-bucket",
+        gcs_base_path="custom_news",
+    )
+
+    assert result == gcs_download_json.NewsArticlesDownloadResult(
+        downloaded_sources=tuple(sources),
+        missing_sources=(),
+        failed_sources=(),
+    )
+    assert [c.kwargs for c in mock_dl.call_args_list] == [
+        {
+            "file_name": f"{src}_articles.json",
+            "bucket_name": "custom-bucket",
+            "gcs_base_path": "custom_news",
+            "date_str": "20261230",
+            "local_file_path": str(tmp_path),
+            "missing_ok": True,
+        }
+        for src in sources
+    ]
+
+
+def test_download_news_articles_to_local_classifies_missing_and_failures(mocker, tmp_path, caplog):
+    """일부 섹션이 누락(1)·버킷 오류(2)·예외여도 멈추지 않고 나머지 섹션을 내려받아 결과를 분류한다."""
+    outcomes = {
+        "zdnet_semiconductor_articles.json": 0,
+        "thelec_battery_articles.json": 1,
+        "etnews_electronics_articles.json": 2,
+        "etnews_software_articles.json": OSError("network broken"),
+        "etnews_it_articles.json": 0,
+    }
+
+    def fake_download(*, file_name, **kwargs):
+        outcome = outcomes[file_name]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    mocker.patch.object(gcs_download_json, "download_gcs_to_local", side_effect=fake_download)
+    caplog.set_level(logging.WARNING, logger=gcs_download_json.logger.name)
+
+    result = gcs_download_json.download_news_articles_to_local(
+        sources=["zdnet_semiconductor", "thelec_battery", "etnews_electronics", "etnews_software", "etnews_it"],
+        date_str="20261230",
+        local_file_path=str(tmp_path),
+    )
+
+    assert result == gcs_download_json.NewsArticlesDownloadResult(
+        downloaded_sources=("zdnet_semiconductor", "etnews_it"),
+        missing_sources=("thelec_battery",),
+        failed_sources=("etnews_electronics", "etnews_software"),
+    )
+    levels = [level for level, _ in _logged(caplog)]
+    assert levels == [logging.WARNING, logging.ERROR, logging.ERROR]
+
+
+def test_download_news_articles_to_local_all_missing(mocker, tmp_path):
+    """모든 섹션 파일이 GCS 에 없으면 downloaded_sources 가 비어 있고 전부 missing_sources 로 기록된다."""
+    mocker.patch.object(gcs_download_json, "download_gcs_to_local", return_value=1)
+    sources = ["zdnet_semiconductor", "thelec_battery"]
+
+    result = gcs_download_json.download_news_articles_to_local(
+        sources=sources,
+        date_str="20261230",
+        local_file_path=str(tmp_path),
+    )
+
+    assert result.downloaded_sources == ()
+    assert result.missing_sources == tuple(sources)
+    assert result.failed_sources == ()

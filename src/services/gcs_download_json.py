@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+from dataclasses import dataclass
 
 from google.cloud import storage
 
@@ -107,3 +108,62 @@ def download_bytes_with_generation(
 
     logger.info(f"finish to read 'gs://{bucket_name}/{gcs_source_path}' (generation {generation}, {len(content)} bytes)")
     return content, generation
+
+
+@dataclass(frozen=True)
+class NewsArticlesDownloadResult:
+    """GCS news_data/{date}/ 에서 섹션별 기사 JSON 을 내려받은 결과."""
+
+    downloaded_sources: tuple[str, ...]
+    missing_sources: tuple[str, ...]
+    failed_sources: tuple[str, ...]
+
+
+def download_news_articles_to_local(
+    sources: list[str] | tuple[str, ...],
+    date_str: str,
+    local_file_path: str,
+    bucket_name: str = "gcs-private-pjt-data",
+    gcs_base_path: str = "news_data",
+) -> NewsArticlesDownloadResult:
+    """
+    지정한 섹션 목록의 `{source}_articles.json` 파일들을 GCS `news_data/{date_str}/` 에서 로컬 폴더로 내려받습니다.
+    일부 섹션 파일이 GCS 에 없거나 내려받기에 실패해도 나머지 섹션 다운로드를 계속 시도하고,
+    성공·누락·실패 섹션 목록을 NewsArticlesDownloadResult 로 돌려줍니다.
+    """
+    downloaded: list[str] = []
+    missing: list[str] = []
+    failed: list[str] = []
+
+    for source in sources:
+        file_name = f"{source}_articles.json"
+        try:
+            ret = download_gcs_to_local(
+                file_name=file_name,
+                bucket_name=bucket_name,
+                gcs_base_path=gcs_base_path,
+                date_str=date_str,
+                local_file_path=local_file_path,
+                missing_ok=True,
+            )
+        except Exception as exc:
+            logger.error(f"기사 파일 '{file_name}' GCS 내려받기 중 예외 발생: {exc}")
+            failed.append(source)
+            continue
+
+        if ret == 0:
+            downloaded.append(source)
+        elif ret == 1:
+            logger.warning(
+                f"GCS 에 기사 파일이 없어 건너뜁니다: gs://{bucket_name}/{gcs_base_path}/{date_str}/{file_name}"
+            )
+            missing.append(source)
+        else:
+            logger.error(f"기사 파일 '{file_name}' GCS 내려받기 실패 (ret={ret})")
+            failed.append(source)
+
+    return NewsArticlesDownloadResult(
+        downloaded_sources=tuple(downloaded),
+        missing_sources=tuple(missing),
+        failed_sources=tuple(failed),
+    )

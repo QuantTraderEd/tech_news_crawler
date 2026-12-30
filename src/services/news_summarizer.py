@@ -8,12 +8,13 @@ import tempfile
 import threading
 import traceback
 from collections import Counter
+from dataclasses import dataclass
 
 import pytz
 from google import genai
 from google.genai import types, errors
 
-from src.services import gemini_config, gcs_upload_json, gcs_download_json
+from src.services import gemini_config, gcs_upload_json, gcs_download_json, news_crawler_common
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
@@ -37,8 +38,8 @@ _managed_client = None      # get_gemini_client() 가 직접 생성해 캐싱한
 _managed_client_pid = None  # _managed_client 를 생성한 프로세스 PID (fork 뒤 워커에서 재초기화용)
 
 
-def load_api_key_from_config(config_path: str = None) -> str:
-    """config.json 에서 GEMINI_API_KEY 를 읽습니다. 없거나 잘못되면 GeminiConfigError 를 올립니다."""
+def load_api_key_from_config(config_path: str | None = None) -> str:
+    """환경 변수 GEMINI_API_KEY 를 우선 조회하고, 없으면 config.json 에서 읽습니다. 둘 다 없거나 잘못되면 GeminiConfigError 를 올립니다."""
     path = config_path if config_path is not None else os.path.join(
         pjt_home_path, gemini_config.DEFAULT_CONFIG_FILENAME
     )
@@ -47,10 +48,10 @@ def load_api_key_from_config(config_path: str = None) -> str:
 
 def get_gemini_client():
     """
-    Gemini API 클라이언트를 반환합니다. 최초 호출 시 config.json 을 읽어 생성하고 프로세스 내에서 재사용합니다.
+    Gemini API 클라이언트를 반환합니다. 최초 호출 시 환경 변수 GEMINI_API_KEY(없으면 config.json)를 읽어 생성하고 프로세스 내에서 재사용합니다.
       - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(client is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
-      - gunicorn --preload 등 fork 이후 자식 프로세스에서는 at-fork 훅과 PID 변경 감지로 부모 클라이언트를 재사용하지 않고 새로 만듭니다.
-      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 접근에서도 전체 조회·초기화를 Lock 안에서 수행해 torn-read 없이 한 번만 생성합니다.
+      - fork 이후 자식 프로세스에서는 at-fork 훅과 PID 변경 감지로 부모 클라이언트를 재사용하지 않고 새로 만듭니다.
+      - 다중 스레드 동시 접근에서도 전체 조회·초기화를 Lock 안에서 수행해 torn-read 없이 한 번만 생성합니다.
     """
     global client, _managed_client, _managed_client_pid
     with _client_lock:
@@ -430,52 +431,113 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
 
     return results, counts
 
-def main(base_ymd: str, client=None):
+@dataclass(frozen=True)
+class SummaryRunResult:
+    """뉴스 요약 배치 실행 결과를 호출자에게 전달하는 불변 결과 객체."""
+
+    counts: Counter
+    output_path: str
+    missing_sources: tuple[str, ...] = ()
+    failed_urls: tuple[str, ...] = ()
+
+
+def main(
+    base_ymd: str,
+    client=None,
+    data_dir: str | None = None,
+    sources: list[str] | tuple[str, ...] | None = None,
+    upload_gcs: bool = True,
+) -> SummaryRunResult:
     """
-    수집된 뉴스 기사 JSON 파일들을 요약해 로컬 저장 및 GCS 업로드를 수행합니다.
+    수집된 뉴스 기사 JSON 파일들을 요약해 로컬 원자적 저장 및(옵션에 따라) GCS 업로드를 수행합니다.
     GCS 의 당일·전일 summarized_news.json 에 같은 URL 의 요약이 있으면 Gemini 를 부르지 않고 그 요약을 다시 씁니다.
+
+    일부 섹션의 기사 파일이 없더라도 WARNING 로그만 남기고 나머지 섹션을 끝까지 요약합니다.
+    단, 대상 섹션 파일이 하나도 없으면 기존 정상 summarized_news.json 을 빈 배열로 덮어쓰지 않도록 RuntimeError 를 올립니다.
+    예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파합니다.
 
     :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 기사 요약 시점에 지연 초기화합니다.
-                   config.json 설정 오류(GeminiConfigError) 등 예외 발생 시 저장·업로드 없이 sys.exit(1) 로 종료합니다.
+    :param str | None data_dir: 기사 JSON 입력 및 summarized_news.json 출력 디렉토리 (None 이면 {pjt_home_path}/data)
+    :param list[str] | tuple[str, ...] | None sources: 요약 대상 섹션 목록 (None 이면 NEWS_SOURCE_LIST 10개 전체)
+    :param bool upload_gcs: True 면 summarized_news.json 을 GCS 에 업로드하고 반환 코드를 검증합니다.
+    :return: SummaryRunResult 요약 집계·출력 경로·누락 섹션·요약 실패 URL 결과 객체
     """
+    work_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
+    target_sources = list(NEWS_SOURCE_LIST) if sources is None else list(sources)
+    if not target_sources:
+        raise ValueError("요약 대상 뉴스 소스 목록이 비어 있습니다.")
 
-    try:
-        reuse_summaries = load_reuse_summaries(base_ymd)
+    news_items = []
+    missing_sources = []
+    loaded_source_count = 0
 
-        news_items = []
-        for news_source in NEWS_SOURCE_LIST:
-            json_file_path = f'{pjt_home_path}/data/{news_source}_articles.json' # 뉴스 데이터 JSON 파일 경로
+    for news_source in target_sources:
+        json_file_path = os.path.join(work_dir, f"{news_source}_articles.json")
+        if not os.path.exists(json_file_path):
+            logger.warning(f"기사 파일이 없어 건너뜁니다: {json_file_path}")
+            missing_sources.append(news_source)
+            continue
 
-            with open(json_file_path, 'r', encoding='utf-8') as f:
-                news_data_list = json.load(f)
+        with open(json_file_path, 'r', encoding='utf-8') as f:
+            news_data_list = json.load(f)
 
-            logger.info(f"뉴스사이트: {news_source} ({len(news_data_list)}건)")
-            news_items.extend(news_data_list)
+        if not isinstance(news_data_list, list):
+            raise ValueError(
+                f"기사 파일 '{json_file_path}' 의 최상위 JSON 값은 목록(list)이어야 합니다 "
+                f"(현재 타입: {type(news_data_list).__name__})."
+            )
 
-        summarized_results, counts = summarize_articles(news_items, reuse_summaries, client)
+        loaded_source_count += 1
+        logger.info(f"뉴스사이트: {news_source} ({len(news_data_list)}건)")
+        news_items.extend(news_data_list)
 
-        # 요약 결과를 'date'를 1차 기준으로, 'url'을 2차 기준으로 정렬
-        sorted_results = sorted(summarized_results, key=lambda x: (x['date'], x['url']), reverse=True)
+    if loaded_source_count == 0:
+        raise RuntimeError(
+            f"읽을 수 있는 기사 JSON 파일이 하나도 없습니다 (대상 {len(target_sources)}개 섹션 모두 누락: {work_dir}). "
+            "기존 summarized_news.json 보호를 위해 요약 저장·업로드를 중단합니다."
+        )
 
-        # 요약된 결과를 새로운 JSON 파일로 저장
-        output_json_path = f'{pjt_home_path}/data/summarized_news.json'
-        with open(output_json_path, 'w', encoding='utf-8') as f:
-            json.dump(sorted_results, f, ensure_ascii=False, indent=2)
-        logger.info(f"\n모든 요약이 완료되었습니다. 결과는 '{output_json_path}'에 저장되었습니다.")
+    reuse_summaries = load_reuse_summaries(base_ymd)
 
-        # json 파일 GCS 에 업로드
-        gcs_upload_json.upload_local_file_to_gcs(local_file_path=output_json_path,
-                                                date_str=base_ymd)
+    summarized_results, counts = summarize_articles(news_items, reuse_summaries, client)
 
-        logger.info(f"뉴스 요약 집계 - 읽은 기사: {counts['read']}건, 중복 URL 제외: {counts['duplicates']}건, "
-                    f"기존 요약 재사용: {counts['reused']}건, 새로 요약: {counts['summarized']}건, "
-                    f"요약 실패: {counts['failed']}건, 본문 없어 건너뜀: {counts['no_content']}건, "
-                    f"Gemini 호출: {counts['summarized'] + counts['failed']}회")
-    except Exception:
-        msg = traceback.format_exc()
-        logger.error(msg)
-        sys.exit(1)
+    # 요약 결과를 'date'를 1차 기준으로, 'url'을 2차 기준으로 정렬
+    sorted_results = sorted(summarized_results, key=lambda x: (x['date'], x['url']), reverse=True)
+
+    # 요약된 결과를 새로운 JSON 파일로 원자적 저장
+    output_json_path = os.path.join(work_dir, "summarized_news.json")
+    news_crawler_common.write_json_atomic(output_json_path, sorted_results, indent=2)
+    logger.info(f"\n모든 요약이 완료되었습니다. 결과는 '{output_json_path}'에 저장되었습니다.")
+
+    # json 파일 GCS 에 업로드 및 반환 코드 검증
+    if upload_gcs:
+        upload_ret = gcs_upload_json.upload_local_file_to_gcs(
+            local_file_path=output_json_path,
+            date_str=base_ymd,
+        )
+        if upload_ret != 0:
+            raise RuntimeError(
+                f"요약 결과 GCS 업로드 실패: '{output_json_path}' (date={base_ymd}, ret={upload_ret})"
+            )
+
+    logger.info(f"뉴스 요약 집계 - 읽은 기사: {counts['read']}건, 중복 URL 제외: {counts['duplicates']}건, "
+                f"기존 요약 재사용: {counts['reused']}건, 새로 요약: {counts['summarized']}건, "
+                f"요약 실패: {counts['failed']}건, 본문 없어 건너뜀: {counts['no_content']}건, "
+                f"Gemini 호출: {counts['summarized'] + counts['failed']}회")
+
+    failed_urls = tuple(
+        item["url"]
+        for item in sorted_results
+        if str(item.get("summary", "")).startswith(SUMMARY_FAILURE_PREFIX)
+    )
+    return SummaryRunResult(
+        counts=counts,
+        output_path=output_json_path,
+        missing_sources=tuple(missing_sources),
+        failed_urls=failed_urls,
+    )
+
 
 if __name__ == "__main__":
     import argparse
@@ -490,6 +552,17 @@ if __name__ == "__main__":
         help="뉴스 기준 일자 (yyyymmdd), 미입력 시 현재 날짜가 기본값",
         nargs='?'
     )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="기사 JSON 입력 및 요약 결과 저장 디렉토리 (미입력 시 기본 data/ 폴더)",
+    )
+    parser.add_argument(
+        "--no-upload-gcs",
+        action="store_true",
+        help="요약 결과 JSON 을 GCS 에 업로드하지 않습니다.",
+    )
 
     args = parser.parse_args()
 
@@ -499,4 +572,8 @@ if __name__ == "__main__":
     except ValueError:
         parser.error(f"잘못된 날짜 형식입니다: {args.base_ymd}. yyyymmdd 형식으로 입력해주세요.")
 
-    main(base_ymd=args.base_ymd)
+    try:
+        main(base_ymd=args.base_ymd, data_dir=args.data_dir, upload_gcs=not args.no_upload_gcs)
+    except Exception:
+        logger.error(traceback.format_exc())
+        sys.exit(1)

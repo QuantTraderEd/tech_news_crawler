@@ -113,26 +113,32 @@ def upload_bytes_if_generation_match(content: bytes,
                 f"(generation {generation} -> {blob.generation})")
     return blob.generation
 
-def main(target_news_site: str, base_ymd: str):
+def main(target_news_site: str, base_ymd: str, data_dir: str | None = None) -> list[str]:
     """
-    articles.json 파일 GCS 업로드 메인 배치
+    articles.json 파일 GCS 업로드 메인 배치.
+    업로드 반환 코드가 0 이 아니거나 예외가 발생하면 sys.exit(1) 대신 예외를 호출자로 전파합니다.
     :param str target_news_site: 뉴스 수집 사이트 이름 (zdnet, thelec, etnews)
     :param str base_ymd: GCS 업로드 날짜 (yyyymmdd)
-    :return: None
+    :param str | None data_dir: 업로드 대상 JSON 이 위치한 디렉토리 (None 이면 기본 {pjt_home_path}/data)
+    :return: 업로드 완료된 로컬 파일 경로 목록
     """
+    local_data_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
+    uploaded_files: list[str] = []
 
-    local_data_dir=f'{pjt_home_path}/data'
-    try:
-        for filename in os.listdir(local_data_dir):
-            if filename.endswith('.json') and filename.startswith(target_news_site):
-                local_file_path = os.path.join(local_data_dir, filename)
-                upload_local_file_to_gcs(local_file_path, date_str=base_ymd)
-            else:
-                logger.info(f"skip target file...: '{filename}'")
-    except Exception:
-        err_msg = traceback.format_exc()
-        logger.error(err_msg)
-        sys.exit(1)
+    for filename in sorted(os.listdir(local_data_dir)):
+        if filename.endswith('.json') and filename.startswith(target_news_site):
+            local_file_path = os.path.join(local_data_dir, filename)
+            ret = upload_local_file_to_gcs(local_file_path, date_str=base_ymd)
+            if ret != 0:
+                raise RuntimeError(
+                    f"GCS 업로드 실패: '{local_file_path}' (date={base_ymd}, ret={ret})"
+                )
+            uploaded_files.append(local_file_path)
+        else:
+            logger.info(f"skip target file...: '{filename}'")
+
+    return uploaded_files
+
 
 if __name__ == "__main__":
     import argparse
@@ -159,6 +165,13 @@ if __name__ == "__main__":
         nargs='?'
     )
 
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="업로드할 JSON 파일 디렉토리 (미입력 시 기본 data/ 폴더)",
+    )
+
     args = parser.parse_args()
 
     # base_ymd 유효성 검증
@@ -167,4 +180,8 @@ if __name__ == "__main__":
     except ValueError:
         parser.error(f"잘못된 날짜 형식입니다: {args.base_ymd}. yyyymmdd 형식으로 입력해주세요.")
 
-    main(target_news_site=args.target_news_site, base_ymd=args.base_ymd)
+    try:
+        main(target_news_site=args.target_news_site, base_ymd=args.base_ymd, data_dir=args.data_dir)
+    except Exception:
+        logger.error(traceback.format_exc())
+        sys.exit(1)

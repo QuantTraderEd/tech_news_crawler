@@ -7,9 +7,12 @@ requests, time, random 은 모듈로 import 하고 requests.get(...), time.sleep
 import os
 import re
 import sys
+import json
 import time
 import random
 import logging
+import tempfile
+from dataclasses import dataclass
 
 import requests
 from bs4 import Comment, NavigableString
@@ -233,12 +236,60 @@ def strip_reporter_suffix(text: str) -> str:
     return words[0] if len(words) > 1 else text.removesuffix("기자")
 
 
-def log_collect_summary(logger, file_name: str, articles: list[dict]) -> None:
+@dataclass(frozen=True)
+class SectionCollectResult:
+    """단일 섹션 크롤링 실행 결과를 호출자에게 전달하는 불변 결과 객체."""
+
+    media: str
+    section: str
+    section_en: str
+    file_name: str
+    file_path: str
+    article_count: int
+    empty_content_count: int
+
+
+def write_json_atomic(file_path: str, data, indent: int = 2) -> None:
+    """
+    JSON 데이터를 같은 디렉토리의 임시 파일에 먼저 쓴 뒤 os.replace() 로 원자적으로 교체합니다.
+    저장 도중 예외가 발생해도 기존 파일이 잘리거나 깨지지 않도록 임시 파일을 정리하고 예외를 전파합니다.
+    출력 상위 디렉토리가 없으면 자동으로 생성합니다.
+    """
+    abs_path = os.path.abspath(file_path)
+    parent_dir = os.path.dirname(abs_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    base_name = os.path.basename(abs_path)
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=f".{base_name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            json.dump(data, tmp_file, ensure_ascii=False, indent=indent)
+            tmp_file.flush()
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def log_collect_summary(logger, file_name: str, articles: list[dict]) -> int:
     """
     크롤러가 파일 하나를 쓴 뒤 수집 결과를 한 줄로 남깁니다. 기간 내 기사가 0건이면 WARNING 입니다.
     운영 확인에서 이 문구를 찾으므로 세 크롤러가 모두 이 함수를 쓴다.
     :param logger: 부르는 크롤러의 로거
     :param file_name: 경로를 뺀 파일 이름 (예: thelec_semiconductor_articles.json)
+    :return: 본문이 비어 있는 기사 건수
     """
     empty_count = sum(1 for article in articles if not (article.get('content') or '').strip())
     message = f"[수집 집계] {file_name}: 기간 내 기사 {len(articles)}건, 본문 빈 기사 {empty_count}건"
@@ -246,6 +297,7 @@ def log_collect_summary(logger, file_name: str, articles: list[dict]) -> None:
         logger.info(message)
     else:
         logger.warning(message)
+    return empty_count
 
 
 class FailureGuard:

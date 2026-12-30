@@ -1,16 +1,17 @@
 import os
 import sys
+import json
 import runpy
 import logging
 import datetime as dt
-from unittest.mock import MagicMock, patch, mock_open
+from unittest.mock import MagicMock, patch
 
 import pytz
 import pytest
 import requests
 from bs4 import BeautifulSoup
 
-from src.services import news_crawler_thelec
+from src.services import news_crawler_common, news_crawler_thelec
 from src.services.news_crawler_thelec import (
     THELEC_MAX_PAGES,
     PARSE_FAILED_DATETIME,
@@ -484,10 +485,9 @@ def test_http_404_does_not_block_article_requests(mock_get, crawler):
 # --- Test Cases for main Function ---
 
 @patch('src.services.news_crawler_thelec.ThelecNewsCrawler')
-@patch('src.services.news_crawler_thelec.open', new_callable=mock_open)
-@patch('src.services.news_crawler_thelec.json.dump')
-def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_agent):
-    """Test the main function's success path."""
+@patch('src.services.news_crawler_common.write_json_atomic')
+def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
+    """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고 SectionCollectResult 를 반환한다."""
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
@@ -495,7 +495,7 @@ def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_age
     mock_crawler_instance.fetch_article_content.return_value = "Full article content."
     MockCrawler.return_value = mock_crawler_instance
 
-    thelec_main(target_section="반도체", base_ymd="20240101")
+    result = thelec_main(target_section="반도체", base_ymd="20240101")
 
     MockCrawler.assert_called_once_with(
         "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2&view_type=sm",
@@ -505,53 +505,57 @@ def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_age
     mock_crawler_instance.fetch_articles.assert_called_once_with(pages=THELEC_MAX_PAGES)
     mock_crawler_instance.fetch_article_content.assert_called_once_with('http://fake.url')
 
-    expected_filepath = os.path.join(pjt_home_path, 'data/thelec_semiconductor_articles.json')
-    mock_file_open.assert_called_once_with(expected_filepath, 'w', encoding='utf-8')
-
+    expected_filepath = os.path.join(pjt_home_path, 'data', 'thelec_semiconductor_articles.json')
     expected_data = [{'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': 'Full article content.'}]
-    mock_json_dump.assert_called_once_with(expected_data, mock_file_open(), ensure_ascii=False, indent=2)
+    mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
+    assert result == news_crawler_common.SectionCollectResult(
+        media="thelec",
+        section="반도체",
+        section_en="semiconductor",
+        file_name="thelec_semiconductor_articles.json",
+        file_path=expected_filepath,
+        article_count=1,
+        empty_content_count=0,
+    )
 
 @patch('src.services.news_crawler_thelec.ThelecNewsCrawler')
 @patch('sys.exit')
 def test_main_exception(mock_exit, MockCrawler, mock_user_agent):
-    """Test the main function's exception handling."""
+    """서비스 main() 은 예외 발생 시 sys.exit(1) 하지 않고 호출자로 예외를 그대로 전파한다."""
     mock_crawler_instance = MagicMock()
-    mock_crawler_instance.fetch_articles.side_effect = Exception("Test exception")
+    mock_crawler_instance.fetch_articles.side_effect = RuntimeError("Test exception")
     MockCrawler.return_value = mock_crawler_instance
 
-    thelec_main(target_section="반도체", base_ymd="20240101")
-    mock_exit.assert_called_once_with(1)
+    with pytest.raises(RuntimeError, match="Test exception"):
+        thelec_main(target_section="반도체", base_ymd="20240101")
 
-def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent):
+    mock_exit.assert_not_called()
+
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent, tmp_path):
     """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다."""
-    from src.services import news_crawler_thelec
     content = "A" * 100 + "B" * 250
     MockCrawler = mocker.patch('src.services.news_crawler_thelec.ThelecNewsCrawler')
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
     MockCrawler.return_value.fetch_article_content.return_value = content
-    mocker.patch('src.services.news_crawler_thelec.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
     caplog.set_level("INFO", logger=news_crawler_thelec.logger.name)
 
-    thelec_main(target_section="반도체", base_ymd="20240101")
+    result = thelec_main(target_section="반도체", base_ymd="20240101", data_dir=str(tmp_path))
 
     snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
     assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
-    assert mock_json_dump.call_args.args[0][0]['content'] == content
+    saved = json.loads((tmp_path / result.file_name).read_text(encoding="utf-8"))
+    assert saved[0]['content'] == content
 
 # --- T-9: main 의 저장 항목과 수집 집계 로그 ---
 
 @pytest.fixture
-def run_main(mocker, mock_user_agent):
-    """파일 쓰기를 대역으로 바꾸고 main("반도체", "20261224") 를 부른 뒤 저장하려던 항목을 돌려준다."""
-    mocker.patch('src.services.news_crawler_thelec.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
-
+def run_main(tmp_path, mock_user_agent):
+    """임시 폴더(data_dir)로 main("반도체", "20261224") 를 부른 뒤 저장된 JSON 항목을 돌려준다."""
     def run():
-        thelec_main(target_section="반도체", base_ymd="20261224")
-        return mock_json_dump.call_args.args[0]
+        result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+        return json.loads((tmp_path / result.file_name).read_text(encoding="utf-8"))
     return run
 
 def test_main_saves_articles_and_logs_summary(mock_get, run_main, crawler_log):
@@ -590,8 +594,7 @@ def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
 
 def test_main_defense_energy_section(mocker, mock_get, mock_user_agent):
     """방산에너지 섹션은 S1N6 목록을 읽어 thelec_defense_energy_articles.json 에 쓴다."""
-    mock_file_open = mocker.patch('src.services.news_crawler_thelec.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
+    mock_write_json = mocker.patch('src.services.news_crawler_common.write_json_atomic')
     title = "방산\u2027에너지 < 기사목록 - 디일렉(THE ELEC)"
     mock_get.side_effect = [
         make_response(list_page(list_item(101), title=title)),
@@ -599,24 +602,25 @@ def test_main_defense_energy_section(mocker, mock_get, mock_user_agent):
         make_response(DESKTOP_ARTICLE_HTML),
     ]
 
-    thelec_main(target_section="방산에너지", base_ymd="20261224")
+    result = thelec_main(target_section="방산에너지", base_ymd="20261224")
 
     list_url = "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N6&view_type=sm"
     assert requested_urls(mock_get) == [list_url + "&page=1", list_url + "&page=2", ARTICLE_URL + "101"]
-    mock_file_open.assert_called_once_with(
-        os.path.join(pjt_home_path, 'data/thelec_defense_energy_articles.json'), 'w', encoding='utf-8')
-    assert idxnos(mock_json_dump.call_args.args[0]) == [101]
+    expected_path = os.path.join(pjt_home_path, 'data', 'thelec_defense_energy_articles.json')
+    assert mock_write_json.call_args.args[0] == expected_path
+    assert idxnos(mock_write_json.call_args.args[1]) == [101]
+    assert result.section_en == "defense_energy"
+    assert result.article_count == 1
 
-def test_main_exits_for_removed_automotive_section(mocker, mock_get, mock_user_agent):
-    """자동차는 디일렉에 없는 섹션이라 요청도 파일 쓰기도 없이 SystemExit(1) 로 끝난다."""
-    mock_file_open = mocker.patch('src.services.news_crawler_thelec.open', mock_open())
+def test_main_raises_for_removed_automotive_section(mocker, mock_get, mock_user_agent):
+    """자동차는 디일렉에 없는 섹션이라 요청도 파일 쓰기도 없이 KeyError 를 올린다."""
+    mock_write_json = mocker.patch('src.services.news_crawler_common.write_json_atomic')
 
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(KeyError):
         thelec_main(target_section="자동차", base_ymd="20261224")
 
-    assert exc_info.value.code == 1
     mock_get.assert_not_called()
-    mock_file_open.assert_not_called()
+    mock_write_json.assert_not_called()
 
 # --- 검토 중점 보강 (I3-2 단계 2 독립 검증) ---
 
@@ -627,9 +631,8 @@ ALL_TITLE = "전체 < 기사목록 - 디일렉(THE ELEC)"
 
 @pytest.fixture
 def capture_saved(mocker, mock_user_agent):
-    """main() 의 파일 쓰기를 대역으로 바꾼다. (열린 파일 대역, json.dump 대역)을 돌려준다."""
-    return (mocker.patch('src.services.news_crawler_thelec.open', mock_open()),
-            mocker.patch('src.services.news_crawler_thelec.json.dump'))
+    """main() 의 원자적 파일 쓰기를 대역으로 바꾼다. write_json_atomic 대역을 돌려준다."""
+    return mocker.patch('src.services.news_crawler_common.write_json_atomic')
 
 
 # --- 옆 칸·목록 영역 밖의 글 ---
@@ -679,7 +682,7 @@ def test_main_resolves_year_across_new_year(mock_get, capture_saved, base_ymd, i
 
     thelec_main(target_section="반도체", base_ymd=base_ymd)
 
-    saved = capture_saved[1].call_args.args[0]
+    saved = capture_saved.call_args.args[1]
     assert {int(a['url'].removeprefix(ARTICLE_URL)): a['published_date'] for a in saved} == expected
     assert len(saved) == len(expected)
 
@@ -768,18 +771,18 @@ def test_main_wait_time_is_bounded_when_site_keeps_failing(mock_get, capture_sav
     assert sum(c.args[0] for c in mock_sleep.call_args_list) == 30
     assert mock_get.call_count == 1 + 2 * 3 + 3 * 3   # 1쪽, 실패한 목록 2쪽, 차단 전 기사 3건
     assert all(c.kwargs['timeout'] == 15 for c in mock_get.call_args_list)
-    saved = capture_saved[1].call_args.args[0]
+    saved = capture_saved.call_args.args[1]
     assert len(saved) == 8
     assert all(a['content'].startswith("네트워크 오류: ") for a in saved)
     assert [a['content'] == SKIPPED_TEXT for a in saved] == [False] * 3 + [True] * 5
 
 def test_main_writes_empty_file_when_first_list_page_fails(mock_get, capture_saved, mock_sleep, crawler_log):
-    """1쪽이 실패해도 빈 목록 파일은 쓴다(파일이 없으면 요약기가 SystemExit(1) 로 끝난다)."""
+    """1쪽이 실패해도 빈 목록 파일은 쓴다."""
     mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
 
     thelec_main(target_section="방산에너지", base_ymd="20261224")
 
-    assert capture_saved[1].call_args.args[0] == []
+    assert capture_saved.call_args.args[1] == []
     assert sum(c.args[0] for c in mock_sleep.call_args_list) == 6
     assert mock_get.call_count == 3
     assert "[수집 집계] thelec_defense_energy_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건" in messages(crawler_log, "WARNING")
@@ -805,8 +808,8 @@ def test_main_accepts_only_its_own_section(mock_get, capture_saved, crawler_log,
     thelec_main(target_section=section, base_ymd="20261224")
 
     assert requested_urls(mock_get)[0] == LIST_URL.format(code) + "&page=1"
-    assert capture_saved[0].call_args.args[0] == os.path.join(pjt_home_path, "data", file_name)
-    assert idxnos(capture_saved[1].call_args.args[0]) == [101]
+    assert capture_saved.call_args.args[0] == os.path.join(pjt_home_path, "data", file_name)
+    assert idxnos(capture_saved.call_args.args[1]) == [101]
     assert messages(crawler_log, "ERROR") == []
 
 @pytest.mark.parametrize("section", list(SITE_TITLES))
@@ -819,7 +822,7 @@ def test_main_saves_nothing_from_another_section_page(mock_get, capture_saved, c
 
     thelec_main(target_section=section, base_ymd="20261224")
 
-    saved = capture_saved[1].call_args.args[0]
+    saved = capture_saved.call_args.args[1]
     if page_section == section:
         assert idxnos(saved) == [101]
     else:

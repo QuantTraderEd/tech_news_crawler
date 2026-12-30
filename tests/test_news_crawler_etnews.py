@@ -1,6 +1,7 @@
 import os
+import json
 import datetime as dt
-from unittest.mock import call, patch, mock_open
+from unittest.mock import call, patch
 
 import pytz
 import pytest
@@ -86,26 +87,53 @@ def test_fetch_articles_keeps_previous_pages_when_list_missing(crawler):
 
 # --- Test Cases for main Function ---
 
-def test_main_content_snippet_log_is_first_100_chars(mocker, caplog):
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, tmp_path):
     """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다. time.sleep 은 대역으로 바꾼다."""
-    from src.services import news_crawler_etnews
     content = "A" * 100 + "B" * 150
     MockCrawler = mocker.patch('src.services.news_crawler_etnews.NewsCrawlerEtnews')
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
     MockCrawler.return_value.fetch_article_content.return_value = content
-    mocker.patch('src.services.news_crawler_etnews.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_etnews.json.dump')
     mock_sleep = mocker.patch('src.services.news_crawler_etnews.time.sleep')
     caplog.set_level("INFO", logger=news_crawler_etnews.logger.name)
 
-    news_crawler_etnews.main(target_section="전자", base_ymd="20240101")
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20240101", data_dir=str(tmp_path))
 
     snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
     assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
-    assert mock_json_dump.call_args.args[0][0]['content'] == content
+    saved = json.loads((tmp_path / result.file_name).read_text(encoding="utf-8"))
+    assert saved[0]['content'] == content
+    assert result == news_crawler_common.SectionCollectResult(
+        media="etnews",
+        section="전자",
+        section_en="electronics",
+        file_name="etnews_electronics_articles.json",
+        file_path=str(tmp_path / "etnews_electronics_articles.json"),
+        article_count=1,
+        empty_content_count=0,
+    )
     mock_sleep.assert_called_once()
+
+
+def test_main_default_data_dir_and_exception_propagation(mocker):
+    """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고, 예외는 sys.exit 없이 전파한다."""
+    MockCrawler = mocker.patch('src.services.news_crawler_etnews.NewsCrawlerEtnews')
+    MockCrawler.return_value.fetch_articles.return_value = []
+    mock_write = mocker.patch('src.services.news_crawler_common.write_json_atomic')
+
+    result = news_crawler_etnews.main(target_section="IT", base_ymd="20240101")
+
+    expected_path = os.path.join(news_crawler_etnews.pjt_home_path, "data", "etnews_it_articles.json")
+    mock_write.assert_called_once_with(expected_path, [], indent=2)
+    assert result.file_path == expected_path
+    assert result.article_count == 0
+
+    MockCrawler.return_value.fetch_articles.side_effect = RuntimeError("etnews boom")
+    mock_exit = mocker.patch('sys.exit')
+    with pytest.raises(RuntimeError, match="etnews boom"):
+        news_crawler_etnews.main(target_section="IT", base_ymd="20240101")
+    mock_exit.assert_not_called()
 
 # --- I3-2 단계 6: 공통 도우미 ---
 # 화면은 ETNews 실제 화면의 태그·id·class 구조만 옮기고 글은 지어낸 것이다.
@@ -358,14 +386,12 @@ def test_list_request_draws_new_user_agent(mocker, mock_get):
 # --- E-7: main ---
 
 @pytest.fixture
-def run_main(mocker, crawler):
-    """파일 쓰기를 대역으로 바꾸고 main("전자", "20250628") 을 부른 뒤 (쓴 파일 이름, 저장하려던 항목) 을 돌려준다."""
-    mock_file_open = mocker.patch('src.services.news_crawler_etnews.open', mock_open())
-    mock_json_dump = mocker.patch('src.services.news_crawler_etnews.json.dump')
-
+def run_main(tmp_path, crawler):
+    """임시 폴더(data_dir)로 main("전자", "20250628") 을 부른 뒤 (쓴 파일 이름, 저장된 항목) 을 돌려준다."""
     def run():
-        news_crawler_etnews.main(target_section="전자", base_ymd="20250628")
-        return os.path.basename(mock_file_open.call_args.args[0]), mock_json_dump.call_args.args[0]
+        result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+        saved = json.loads((tmp_path / result.file_name).read_text(encoding="utf-8"))
+        return result.file_name, saved
     return run
 
 def test_main_reads_up_to_max_pages(mocker, run_main):

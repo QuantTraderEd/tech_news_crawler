@@ -175,13 +175,68 @@ def test_load_gemini_api_key_never_exposes_secret_value(tmp_path, caplog):
     assert secret not in formatted_tb
 
 
-def test_load_gemini_api_key_does_not_fallback_to_env_var(tmp_path, monkeypatch):
-    """GEMINI_API_KEY 환경변수가 설정돼 있어도 config.json 이 없으면 폴백하지 않고 GeminiConfigError 를 올린다."""
-    monkeypatch.setenv(gemini_config.GEMINI_API_KEY_FIELD, "env-key-should-not-be-used")
-    missing = tmp_path / "config.json"
+def test_load_gemini_api_key_prefers_env_var_without_opening_config_json(tmp_path, monkeypatch):
+    """GEMINI_API_KEY 환경 변수가 설정되어 있으면 앞뒤 공백을 제거해 반환하고 config.json 은 열지 않는다."""
+    import builtins
 
+    monkeypatch.setenv(gemini_config.GEMINI_API_KEY_FIELD, "  env-priority-key \n")
+    missing = tmp_path / "missing_config.json"
+
+    def fail_open(*args, **kwargs):
+        raise AssertionError("환경 변수가 있을 때 config.json 을 열면 안 됩니다.")
+
+    monkeypatch.setattr(builtins, "open", fail_open)
+
+    assert load_gemini_api_key(str(missing)) == "env-priority-key"
+    assert load_gemini_api_key(None) == "env-priority-key"
+    assert load_gemini_api_key() == "env-priority-key"
+
+
+def test_load_gemini_api_key_env_var_overrides_config_json(tmp_path, monkeypatch):
+    """환경 변수와 config.json 이 모두 있으면 환경 변수 GEMINI_API_KEY 를 우선 사용한다."""
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"GEMINI_API_KEY": "file-key"}), encoding="utf-8")
+    monkeypatch.setenv(gemini_config.GEMINI_API_KEY_FIELD, "env-key")
+
+    assert load_gemini_api_key(str(cfg)) == "env-key"
+
+
+@pytest.mark.parametrize("env_value", ["", "   \n\t "], ids=["empty", "whitespace"])
+def test_load_gemini_api_key_blank_env_var_falls_back_to_config_json(tmp_path, monkeypatch, env_value):
+    """GEMINI_API_KEY 환경 변수가 비어 있거나 공백뿐이면 config.json 폴백으로 내려간다."""
+    monkeypatch.setenv(gemini_config.GEMINI_API_KEY_FIELD, env_value)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"GEMINI_API_KEY": "fallback-file-key"}), encoding="utf-8")
+
+    assert load_gemini_api_key(str(cfg)) == "fallback-file-key"
+
+    missing = tmp_path / "missing.json"
     with pytest.raises(GeminiConfigError):
         load_gemini_api_key(str(missing))
+
+
+def test_load_gemini_api_key_none_config_path_without_env_raises(monkeypatch, caplog):
+    """환경 변수가 없고 config_path 도 None 이면 ERROR 로그 후 GeminiConfigError 를 올린다."""
+    monkeypatch.delenv(gemini_config.GEMINI_API_KEY_FIELD, raising=False)
+    test_logger = logging.getLogger("test.gemini_config.none_path")
+    caplog.set_level(logging.ERROR, logger=test_logger.name)
+
+    with pytest.raises(GeminiConfigError) as exc_info:
+        load_gemini_api_key(None, log=test_logger)
+
+    assert gemini_config.GEMINI_API_KEY_FIELD in str(exc_info.value)
+    assert len(_error_messages(caplog, test_logger.name)) == 1
+
+
+def test_load_gemini_api_key_env_var_never_exposes_secret_in_logs(monkeypatch, caplog):
+    """환경 변수에서 읽은 API 키도 어떤 로그 레벨에서도 노출되지 않는다."""
+    secret = "SUPER-SECRET-ENV-GEMINI-KEY-55555"
+    monkeypatch.setenv(gemini_config.GEMINI_API_KEY_FIELD, secret)
+    test_logger = logging.getLogger("test.gemini_config.env_secret")
+    caplog.set_level(logging.DEBUG, logger=test_logger.name)
+
+    assert load_gemini_api_key(None, log=test_logger) == secret
+    assert secret not in caplog.text
 
 
 def test_collect_news_summarizer_tests_without_opening_config_json():

@@ -834,3 +834,63 @@ def test_wait_before_request_draws_nothing_when_disabled(product_file, monkeypat
 
     mock_uniform.assert_not_called()
     mock_sleep.assert_not_called()
+
+
+# --- write_json_atomic · SectionCollectResult · log_collect_summary 반환값 ---
+
+def test_write_json_atomic_creates_parent_dir_and_leaves_no_temp_files(tmp_path):
+    """상위 폴더가 없어도 자동 생성해 한글 JSON 을 원자적으로 쓰고 임시 파일을 남기지 않는다."""
+    import json
+
+    target = tmp_path / "nested" / "sub" / "articles.json"
+    payload = [{"title": "반도체 뉴스", "url": "https://example.com/1"}]
+
+    common.write_json_atomic(str(target), payload, indent=2)
+
+    assert target.is_file()
+    assert json.loads(target.read_text(encoding="utf-8")) == payload
+    assert "반도체 뉴스" in target.read_text(encoding="utf-8")
+    assert [p.name for p in target.parent.iterdir()] == ["articles.json"]
+
+
+def test_write_json_atomic_preserves_existing_file_and_cleans_temp_on_failure(tmp_path, mocker):
+    """직렬화 실패나 교체 실패 시 기존 파일 내용을 보존하고 임시 파일을 정리한다."""
+    target = tmp_path / "articles.json"
+    target.write_text('[{"title": "기존 정상 데이터"}]', encoding="utf-8")
+
+    # 1) json.dump 직렬화 실패
+    with pytest.raises(TypeError):
+        common.write_json_atomic(str(target), [{"bad": object()}])
+
+    assert target.read_text(encoding="utf-8") == '[{"title": "기존 정상 데이터"}]'
+    assert [p.name for p in tmp_path.iterdir()] == ["articles.json"]
+
+    # 2) os.replace 실패
+    mocker.patch("src.services.news_crawler_common.os.replace", side_effect=OSError("disk full"))
+    with pytest.raises(OSError, match="disk full"):
+        common.write_json_atomic(str(target), [{"title": "새 데이터"}])
+
+    assert target.read_text(encoding="utf-8") == '[{"title": "기존 정상 데이터"}]'
+    assert [p.name for p in tmp_path.iterdir()] == ["articles.json"]
+
+
+def test_log_collect_summary_returns_empty_content_count():
+    """log_collect_summary 는 본문이 비어 있는 기사 건수를 정수로 반환한다."""
+    articles = [{"content": "정상 본문"}, {"content": ""}, {"content": "  \n"}, {"title": "본문 키 없음"}]
+    assert common.log_collect_summary(news_crawler_zdnet.logger, "sample.json", articles) == 3
+
+
+def test_section_collect_result_is_frozen():
+    """SectionCollectResult 는 불변 dataclass 이다."""
+    result = common.SectionCollectResult(
+        media="zdnet",
+        section="반도체",
+        section_en="semiconductor",
+        file_name="zdnet_semiconductor_articles.json",
+        file_path="/tmp/zdnet_semiconductor_articles.json",
+        article_count=2,
+        empty_content_count=1,
+    )
+    assert result.article_count == 2
+    with pytest.raises(AttributeError):
+        result.article_count = 3

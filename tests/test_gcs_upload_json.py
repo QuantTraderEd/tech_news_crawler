@@ -262,17 +262,16 @@ def mock_main_dependencies(mocker):
     main 함수에 필요한 의존성(os.listdir, upload_local_file_to_gcs, sys.exit)을 목(mock) 처리합니다.
     """
     mock_listdir = mocker.patch('os.listdir')
-    mock_upload = mocker.patch('src.services.gcs_upload_json.upload_local_file_to_gcs')
+    mock_upload = mocker.patch('src.services.gcs_upload_json.upload_local_file_to_gcs', return_value=0)
     mock_exit = mocker.patch('sys.exit')
     return mock_listdir, mock_upload, mock_exit
 
 def test_main_uploads_matching_files(mock_main_dependencies, caplog_setup, mocker):
     """
-    main 함수가 대상 사이트와 확장자에 맞는 파일을 식별하여 업로드 함수를 호출하는지 테스트합니다.
+    main 함수가 대상 사이트와 확장자에 맞는 파일을 정렬된 순서로 업로드하고 업로드 경로 목록을 반환하는지 테스트합니다.
     """
     mock_listdir, mock_upload, _ = mock_main_dependencies
 
-    # os.listdir가 반환할 파일 목록을 설정합니다.
     pjt_home_path = gcs_upload_json.pjt_home_path
     local_data_dir = os.path.join(pjt_home_path, 'data')
     mock_listdir.return_value = [
@@ -285,40 +284,74 @@ def test_main_uploads_matching_files(mock_main_dependencies, caplog_setup, mocke
     target_site = 'zdnet'
     target_ymd = '20240520'
 
-    # 테스트 대상 함수를 호출합니다.
-    gcs_upload_json.main(target_news_site=target_site, base_ymd=target_ymd)
+    uploaded = gcs_upload_json.main(target_news_site=target_site, base_ymd=target_ymd)
 
-    # os.listdir가 올바른 경로로 호출되었는지 확인합니다.
     mock_listdir.assert_called_once_with(local_data_dir)
-
-    # upload_local_file_to_gcs 함수가 올바른 파일에 대해 호출되었는지 확인합니다.
-    expected_calls = [
-        mocker.call(os.path.join(local_data_dir, 'zdnet_news.json'), date_str=target_ymd),
-        mocker.call(os.path.join(local_data_dir, 'zdnet_archive.json'), date_str=target_ymd)
+    expected_paths = [
+        os.path.join(local_data_dir, 'zdnet_archive.json'),
+        os.path.join(local_data_dir, 'zdnet_news.json'),
     ]
-    mock_upload.assert_has_calls(expected_calls, any_order=True)
+    assert uploaded == expected_paths
+    expected_calls = [mocker.call(path, date_str=target_ymd) for path in expected_paths]
+    mock_upload.assert_has_calls(expected_calls)
     assert mock_upload.call_count == 2
 
-    # 건너뛴 파일에 대한 로그가 올바르게 남았는지 확인합니다.
     assert "skip target file...: 'thelec_news.json'" in caplog_setup.text
     assert "skip target file...: 'zdnet_other.txt'" in caplog_setup.text
 
-def test_main_handles_exception(mock_main_dependencies, caplog_setup):
-    """
-    main 함수 내에서 예외가 발생했을 때, sys.exit(1)을 호출하고 오류를 로깅하는지 테스트합니다.
-    """
-    mock_listdir, _, mock_exit = mock_main_dependencies
 
-    # os.listdir 호출 시 예외를 발생시키도록 설정합니다.
+def test_main_supports_custom_data_dir(tmp_path, mocker):
+    """data_dir 인자를 주면 기본 data/ 대신 해당 디렉토리의 JSON 파일을 업로드한다."""
+    (tmp_path / "thelec_battery_articles.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "zdnet_computing_articles.json").write_text("[]", encoding="utf-8")
+    mock_upload = mocker.patch('src.services.gcs_upload_json.upload_local_file_to_gcs', return_value=0)
+
+    uploaded = gcs_upload_json.main(target_news_site='thelec', base_ymd='20261230', data_dir=str(tmp_path))
+
+    expected = str(tmp_path / "thelec_battery_articles.json")
+    assert uploaded == [expected]
+    mock_upload.assert_called_once_with(expected, date_str='20261230')
+
+
+@pytest.mark.parametrize("ret_code", [1, 2], ids=["missing_local", "bucket_error"])
+def test_main_raises_when_upload_returns_nonzero(mock_main_dependencies, ret_code):
+    """upload_local_file_to_gcs 가 0 이 아닌 값을 돌려주면 RuntimeError 를 올리고 sys.exit 는 부르지 않는다."""
+    mock_listdir, mock_upload, mock_exit = mock_main_dependencies
+    mock_listdir.return_value = ['zdnet_semiconductor_articles.json']
+    mock_upload.return_value = ret_code
+
+    with pytest.raises(RuntimeError, match=f"ret={ret_code}"):
+        gcs_upload_json.main(target_news_site='zdnet', base_ymd='20240520')
+
+    mock_exit.assert_not_called()
+
+
+def test_main_propagates_exception_without_sys_exit(mock_main_dependencies):
+    """main 함수 내에서 예외가 발생했을 때 sys.exit(1) 하지 않고 호출자로 예외를 그대로 전파한다."""
+    mock_listdir, _, mock_exit = mock_main_dependencies
     error_message = "Directory not found"
     mock_listdir.side_effect = FileNotFoundError(error_message)
 
-    gcs_upload_json.main(target_news_site='zdnet', base_ymd='20240520')
+    with pytest.raises(FileNotFoundError, match=error_message):
+        gcs_upload_json.main(target_news_site='zdnet', base_ymd='20240520')
 
-    # sys.exit(1)이 호출되었는지 확인합니다.
-    mock_exit.assert_called_once_with(1)
-    # 오류 메시지가 로그에 기록되었는지 확인합니다.
-    assert error_message in caplog_setup.text
+    mock_exit.assert_not_called()
+
+
+def test_cli_exits_with_code_1_on_missing_data_dir(tmp_path):
+    """단독 CLI(__main__)로 실행할 때 존재하지 않는 data-dir 이면 종료 코드 1 로 종료한다."""
+    import sys
+    import subprocess
+
+    missing_dir = tmp_path / "does_not_exist"
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.services.gcs_upload_json", "zdnet", "20261230", "--data-dir", str(missing_dir)],
+        cwd=gcs_upload_json.pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "FileNotFoundError" in proc.stdout or "FileNotFoundError" in proc.stderr
 
 if __name__ == "__main__":
     exit_code = pytest.main(["-v", "tests/test_gcs_upload_json.py::test_main_uploads_matching_files"])
