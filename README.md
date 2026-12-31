@@ -12,12 +12,13 @@
    - ZDNet(4): `반도체`, `자동차`, `배터리`, `컴퓨팅` (달력 3일)
    - 디일렉(3): `반도체`, `배터리`, `방산에너지` (달력 3일)
    - ETNews(3): `전자`, `SW`, `IT` (달력 2일)
+   - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 KST 초 단위)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 기존 `published_date`(`YYYY-MM-DD`)와 함께 저장합니다.
    - 섹션별 부분 실패를 격리해 1개 섹션이 실패해도 나머지 섹션 수집·업로드·요약을 끝까지 수행한 뒤 종료 코드 `1` 로 알립니다.
 4. **Gemini 증분 요약 (`summarized_news.json`)**:
    - GCS 당일·전일 `summarized_news.json` 에서 같은 URL의 유효 요약을 재사용하고, 신규 기사만 통합 `GeminiClient` 로 호출합니다.
    - `429 RetryInfo`·`Retry-After` 기반 대기 재시도, `5xx`·전송 오류 지수 백오프, 호출당(180초)·실행당(900초) 시간 한도 및 동적 타임아웃, 치명 오류(`401`/`403`/`404`/API 키 오류/일일·장기 `429`/연속 5건 일시 장애) 시 즉시 중단(Circuit Breaker)을 적용합니다.
    - 중단 시에도 남은 섹션의 기존 재사용 요약은 계속 보존하고, 유효 요약이 1건 이상이면 원자적으로 저장·업로드한 뒤 종료 코드 `1` 과 Mattermost 요약 중단 알림을 보냅니다.
-   - `(date, url)` 내림차순으로 정렬하고 4개 키(`title`, `date`, `url`, `summary`) 스키마를 유지해 원자적으로 저장·업로드합니다.
+   - `(date, url)` 내림차순으로 정렬하고 6개 키(`title`, `date`, `published_at`, `modified_at`, `url`, `summary`) 스키마로 원자적 저장·업로드합니다(기존 요약 재사용 시에도 최신 기사의 `published_at`·`modified_at` 반영, 과거 스키마 입력은 `null` 호환).
    - 대상 섹션이 모두 실패하거나 기사 파일이 전량 누락되거나 중단 시 유효 요약이 0건이면 기존 `summarized_news.json` 을 덮어쓰지 않고 실패 처리합니다.
 5. **Mattermost 운영 알림 (배치 모드)**: `MATTERMOST_WEBHOOK_URL` 이 설정되어 있으면 실패·부분 실패·요약 실패 경고·비정상 종료·복구·초기 활성화 알림을 전송합니다. VM 미가동 시간의 미전송 알림은 `batch_state/tech_news_crawler.json` 에 최대 50건·7일간 보관했다가 다음 실행에서 재전송합니다.
 
@@ -29,6 +30,9 @@
   - `thelec_{semiconductor,battery,defense_energy}_articles.json`
   - `etnews_{electronics,software,it}_articles.json`
   - `summarized_news.json`
+- **JSON 스키마**:
+  - `*_articles.json`: `title`, `url`, `published_date` (`YYYY-MM-DD`), `published_at` (ISO-8601 KST 초 단위 또는 `null`), `modified_at` (ISO-8601 KST 초 단위 또는 `null`), `content` (`author` 선택)
+  - `summarized_news.json`: `title`, `date` (`YYYY-MM-DD`), `published_at`, `modified_at`, `url`, `summary` (`(date, url)` 내림차순)
 - **보조 상태 경로**: `batch_state/tech_news_crawler.{lock,json}` (`news_data/` 와 분리)
 
 ## 개발 환경 설치
@@ -142,7 +146,7 @@ tech_news_crawler/
 ├── scripts/
 │   └── run_news_batch.sh            # 로컬 실행 래퍼 스크립트
 ├── src/services/
-│   ├── news_crawler_common.py       # 데스크톱 UA, HTTP 재시도, 원자적 JSON 저장, 연속 실패 차단, 집계 로그
+│   ├── news_crawler_common.py       # 데스크톱 UA, HTTP 재시도, 원자적 JSON 저장, 시각 추출·정규화, 연속 실패 차단, 집계 로그
 │   ├── news_crawler_zdnet.py        # ZDNet Korea 4개 섹션 크롤러
 │   ├── news_crawler_thelec.py       # 디일렉 3개 섹션 크롤러
 │   ├── news_crawler_etnews.py       # ETNews 3개 섹션 크롤러
