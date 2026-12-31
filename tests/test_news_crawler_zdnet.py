@@ -326,9 +326,14 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고 SectionCollectResult 를 반환한다."""
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
-        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01',
+         'published_at': '2024-01-01T09:00:00+09:00', 'modified_at': None, 'content': ''}
     ]
-    mock_crawler_instance.fetch_article_content.return_value = "Full article content."
+    mock_crawler_instance.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(
+        content="Full article content.",
+        published_at="2024-01-01T09:00:15+09:00",
+        modified_at="2024-01-01T11:30:00+09:00",
+    )
     MockCrawler.return_value = mock_crawler_instance
 
     result = zdnet_main(target_section="반도체", base_ymd="20240101")
@@ -336,10 +341,17 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     MockCrawler.assert_called_once_with("https://zdnet.co.kr/news/?lstcode=0050")
     mock_crawler_instance.set_target_date_range.assert_called_once()
     mock_crawler_instance.fetch_articles.assert_called_once()
-    mock_crawler_instance.fetch_article_content.assert_called_once_with('http://fake.url')
+    mock_crawler_instance.fetch_article_detail.assert_called_once_with('http://fake.url')
 
     expected_filepath = os.path.join(pjt_home_path, 'data', 'zdnet_semiconductor_articles.json')
-    expected_data = [{'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': 'Full article content.'}]
+    expected_data = [{
+        'title': 'Test Article',
+        'url': 'http://fake.url',
+        'published_date': '2024-01-01',
+        'published_at': '2024-01-01T09:00:15+09:00',
+        'modified_at': '2024-01-01T11:30:00+09:00',
+        'content': 'Full article content.',
+    }]
     mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
     assert result == news_crawler_common.SectionCollectResult(
         media="zdnet",
@@ -422,7 +434,7 @@ def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_a
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
-    MockCrawler.return_value.fetch_article_content.return_value = content
+    MockCrawler.return_value.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(content=content)
     caplog.set_level("INFO", logger=news_crawler_zdnet.logger.name)
 
     zdnet_main(target_section="반도체", base_ymd="20240101", data_dir=str(tmp_path))
@@ -533,7 +545,10 @@ def test_news_post_author(mock_get, ranged_crawler):
     assert [(a['url'], a['author']) for a in articles] == [
         (VIEW_URL + "101", "이기종"), (VIEW_URL + "102", "김윤희"), (VIEW_URL + "104", ""),
         (VIEW_URL + "105", "김동원")]
-    assert all(list(a) == ['title', 'url', 'published_date', 'author', 'content'] for a in articles)
+    assert all(
+        list(a) == ['title', 'url', 'published_date', 'published_at', 'modified_at', 'author', 'content']
+        for a in articles
+    )
 
 def test_mobile_item_title_is_not_repeated(mock_get, ranged_crawler):
     """모바일 형태 항목의 제목은 h2 글만 쓰고(제목 반복·기자·시간 없음), 두 영역에 같은 기사가 있으면 한 번만 남긴다."""
@@ -543,7 +558,8 @@ def test_mobile_item_title_is_not_repeated(mock_get, ranged_crawler):
                                           + mobile_item("sub_news top_line", no, title) + "</body></html>")
 
     assert ranged_crawler.fetch_articles(max_pages=1) == [
-        {"title": title, "url": VIEW_URL + no, "published_date": "2026-12-24", "author": "전화평", "content": ""}]
+        {"title": title, "url": VIEW_URL + no, "published_date": "2026-12-24",
+         "published_at": "2026-12-24T09:40:10+09:00", "modified_at": None, "author": "전화평", "content": ""}]
 
 def test_mobile_items_are_read_only_on_first_page(mock_get, ranged_crawler):
     """sub_news·top_news 는 1쪽에서만 읽는다."""
@@ -776,8 +792,10 @@ def test_main_saves_author_and_logs_summary(mock_get, run_main, crawler_log):
 
     assert run_main() == [
         {"title": "지어낸 기사 제목 101", "url": VIEW_URL + "101", "published_date": "2026-12-24",
+         "published_at": "2026-12-24T09:46:00+09:00", "modified_at": None,
          "author": "홍길동", "content": "\n".join(ARTICLE_LINES)},
         {"title": "지어낸 기사 제목 102", "url": VIEW_URL + "102", "published_date": "2026-12-22",
+         "published_at": "2026-12-22T08:00:00+09:00", "modified_at": None,
          "author": "", "content": ""},
     ]
     summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
@@ -1039,8 +1057,10 @@ def test_newskey_carousel_only_articles_are_collected(mock_user_agent, mock_get)
     assert article_nos(articles) == [20261222100000, 20261224085155, 20261222182806]
     assert articles[1:] == [
         {"title": "지어낸 새 기사 하나", "url": VIEW_URL + "20261224085155", "published_date": "2026-12-24",
+         "published_at": "2026-12-24T08:51:55+09:00", "modified_at": None,
          "author": "김윤희", "content": ""},
         {"title": "지어낸 새 기사 둘", "url": VIEW_URL + "20261222182806", "published_date": "2026-12-22",
+         "published_at": "2026-12-22T18:28:06+09:00", "modified_at": None,
          "author": "이기종", "content": ""},
     ]
 
@@ -1055,6 +1075,7 @@ def test_carousel_duplicate_keeps_news_post_with_byline_date(mock_get, ranged_cr
 
     assert ranged_crawler.fetch_articles() == [
         {"title": "지어낸 목록 제목", "url": VIEW_URL + no, "published_date": "2026-12-24",
+         "published_at": "2026-12-24T00:05:00+09:00", "modified_at": None,
          "author": "홍길동", "content": ""}]
 
 def test_out_of_range_carousel_items_are_skipped(mock_get, ranged_crawler):
@@ -1468,3 +1489,78 @@ def test_main_without_delay_keeps_sleeps_and_logs(mock_get, mock_sleep, run_main
         ("INFO", "Articles saved to zdnet_semiconductor_articles.json"),
         ("INFO", "[수집 집계] zdnet_semiconductor_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건"),
     ]
+
+
+# --- F4-1: ZDNet 작성·수정 시각 추출 및 폴백 ---
+
+def test_fetch_article_detail_extracts_jsonld_and_unmodified_none(mock_get, crawler):
+    """상세 페이지 1회 요청으로 JSON-LD 작성·수정 시각을 추출하고, 미수정 기사(dateModified='')는 None 으로 저장한다."""
+    html_modified = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-07T15:07:07+09:00", "dateModified": "2026-12-07T21:44:21+09:00"}
+      </script>
+      <meta property="dd:published_time" content="2026-12-07T15:07:07+09:00">
+      <meta property="dd:modified_time" content="2026-12-07T21:44:21+09:00">
+    </head><body>
+      <p class="meta"><a href="/news/?lstcode=0050">반도체</a><span>입력 :2026/12/07 15:07\xa0\xa0수정: 2026/12/07 21:44</span></p>
+      <div id="articleBody"><p>수정된 기사 본문</p></div>
+    </body></html>
+    """
+    html_unmodified = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-23T17:09:05+09:00", "dateModified": ""}
+      </script>
+      <meta property="dd:modified_time" content="">
+    </head><body>
+      <p class="meta"><a href="/news/?lstcode=0050">반도체</a><span>입력 :2026/12/23 17:09</span></p>
+      <div id="articleBody"><p>미수정 기사 본문</p></div>
+    </body></html>
+    """
+    mock_get.side_effect = [make_response(html_modified), make_response(html_unmodified)]
+
+    detail_mod = crawler.fetch_article_detail(ARTICLE_URL)
+    detail_unmod = crawler.fetch_article_detail(ARTICLE_URL)
+
+    assert detail_mod == news_crawler_common.ArticleDetail(
+        content="수정된 기사 본문",
+        published_at="2026-12-07T15:07:07+09:00",
+        modified_at="2026-12-07T21:44:21+09:00",
+    )
+    assert detail_unmod == news_crawler_common.ArticleDetail(
+        content="미수정 기사 본문",
+        published_at="2026-12-23T17:09:05+09:00",
+        modified_at=None,
+    )
+    assert mock_get.call_count == 2
+
+
+def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_list_time(mock_get, run_main):
+    """JSON-LD/meta 가 없으면 DOM p.meta 시각을 쓰고, 상세 요청이 실패해도 목록 published_at 은 보존한다."""
+    html_dom_only = (
+        '<html><body><p class="meta"><a href="/news/?lstcode=0050">반도체</a>'
+        '<span>입력 :2026/12/24 09:46\xa0\xa0\xa0\xa0수정: 2026/12/24 14:20</span></p>'
+        '<div id="articleBody"><p>DOM 본문</p></div></body></html>'
+    )
+    def fake_get(url, **kwargs):
+        if url == BASE_URL:
+            return make_response(list_page(news_post(101, "2026.12.24 AM 09:46"), news_post(102, "2026.12.23 PM 05:10")))
+        if url == BASE_URL + "&page=2":
+            return make_response(list_page(news_post(103, OUT_OF_RANGE)))
+        if url == VIEW_URL + "101":
+            return make_response(html_dom_only)
+        raise requests.exceptions.Timeout("timed out")
+
+    mock_get.side_effect = fake_get
+
+    saved = run_main()
+
+    assert saved[0]["published_date"] == "2026-12-24"
+    assert saved[0]["published_at"] == "2026-12-24T09:46:00+09:00"
+    assert saved[0]["modified_at"] == "2026-12-24T14:20:00+09:00"
+    # 상세 요청 실패 시 목록 분 단위 시각 폴백 유지, modified_at 은 None
+    assert saved[1]["published_date"] == "2026-12-23"
+    assert saved[1]["published_at"] == "2026-12-23T17:10:00+09:00"
+    assert saved[1]["modified_at"] is None
+    assert saved[1]["content"] == "타임아웃으로 기사 내용을 찾을 수 없습니다."

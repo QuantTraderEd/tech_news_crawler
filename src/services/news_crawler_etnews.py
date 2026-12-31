@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import random
@@ -156,7 +157,9 @@ class NewsCrawlerEtnews:
                     'title': title,
                     'url': article_url,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
-                    "content": ""  # 내용은 fetch_article_content에서 채움
+                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "modified_at": None,
+                    "content": ""  # 내용은 fetch_article_detail에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
@@ -220,24 +223,41 @@ class NewsCrawlerEtnews:
 
         return news_crawler_common.dedupe_by_url(news_list)
 
-    def fetch_article_content(self, article_url: str) -> str:
+    @staticmethod
+    def _extract_dom_timestamps(soup) -> tuple[str | None, str | None]:
+        """ETNews 상세 화면 div.timewrap / div.time 의 time 태그에서 발행일·수정일 문자열을 보조 추출합니다."""
+        container = soup.select_one('div.timewrap') or soup.select_one('div.time') or soup.find('time')
+        if not container:
+            return None, None
+        text = container.get_text(" ", strip=True)
+        m_pub = re.search(r"발행일\s*:\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", text)
+        m_mod = re.search(r"수정일\s*:\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", text)
+        return (
+            m_pub.group(1) if m_pub else None,
+            m_mod.group(1) if m_mod else None,
+        )
+
+    def fetch_article_detail(self, article_url: str) -> news_crawler_common.ArticleDetail:
         """
-        개별 기사 페이지를 가져와 본문 텍스트를 파싱합니다. 부제가 있으면 본문 앞에 붙입니다.
+        개별 기사 상세 페이지를 1회 요청해 본문(부제 포함)과 작성·수정 시각 메타데이터를 함께 추출합니다.
         요청이 이어서 실패해 차단된 뒤에는 요청하지 않습니다.
         (실패 문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
-        :param article_url: 기사 페이지 URL
-        :return: 기사 본문 텍스트(부제 포함). 본문을 받지 못하면 그 이유를 적은 문구
         """
         if self._guard.blocked:
-            return "Content not found. (request fail!!)"
+            return news_crawler_common.ArticleDetail(content="Content not found. (request fail!!)")
 
         logger.info(f"Fetching content for article: {article_url}")
 
         html = self._fetch_html(article_url)
         if html is None:
-            return "Content not found. (request fail!!)"
+            return news_crawler_common.ArticleDetail(content="Content not found. (request fail!!)")
 
         soup = BeautifulSoup(html, 'html.parser')
+
+        dom_pub, dom_mod = self._extract_dom_timestamps(soup)
+        timestamps = news_crawler_common.extract_article_timestamps(
+            soup, dom_published_at=dom_pub, dom_modified_at=dom_mod
+        )
 
         # 본문은 'div' 태그와 'article_body' 클래스에 포함되어 있음
         content_div = soup.find('div', class_='article_body')
@@ -254,9 +274,21 @@ class NewsCrawlerEtnews:
             # 본문 앞에 붙여, 모바일 화면으로 받아 저장해 온 본문과 같은 형태(부제 줄 + 본문)를 지킨다.
             subtitle_tag = content_div.find_previous_sibling('h3')
             subtitle = subtitle_tag.get_text(separator='\n', strip=True) if subtitle_tag else ""
-            return '\n'.join(part for part in (subtitle, text) if part)
+            content = '\n'.join(part for part in (subtitle, text) if part)
+        else:
+            content = "Content not found."
 
-        return "Content not found."
+        return news_crawler_common.ArticleDetail(
+            content=content,
+            published_at=timestamps.published_at,
+            modified_at=timestamps.modified_at,
+        )
+
+    def fetch_article_content(self, article_url: str) -> str:
+        """
+        개별 기사 페이지를 가져와 본문 텍스트(부제 포함)를 파싱합니다. (fetch_article_detail 호환 래퍼)
+        """
+        return self.fetch_article_detail(article_url).content
 
 
 def main(
@@ -312,9 +344,14 @@ def main(
             logger.info(f"URL: {article['url']}")
             logger.info(f"Published Date: {article['published_date']}")
 
-            content = crawler.fetch_article_content(article['url'])
-            logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
-            article['content'] = content
+            detail = crawler.fetch_article_detail(article['url'])
+            logger.info(f"Content Snippet (first 100 chars): {detail.content[:100]}...")
+            article['content'] = detail.content
+            if detail.published_at:
+                article['published_at'] = detail.published_at
+            else:
+                article.setdefault('published_at', None)
+            article['modified_at'] = detail.modified_at
             time.sleep(random.randint(1, 3))
 
     # 뉴스 데이터 json 파일로 원자적 저장

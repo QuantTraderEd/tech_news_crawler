@@ -11,6 +11,7 @@ import json
 import time
 import random
 import logging
+import datetime as dt
 import tempfile
 from dataclasses import dataclass
 
@@ -61,6 +62,45 @@ CLOUD_RUN_ENVS = ("K_SERVICE", "CLOUD_RUN_JOB")
 # 글을 나눌 때 줄이 바뀌는 자리로 보는 태그
 BLOCK_TAGS = {'p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
               'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre', 'br', 'hr'}
+
+# 기사 작성·수정 시각 정규화 기준 (KST +09:00 고정 오프셋; pytz LMT +08:28 함정 방지)
+KST_OFFSET = dt.timezone(dt.timedelta(hours=9))
+MIN_VALID_YEAR = 1990
+
+# JSON-LD 에서 기사 노드로 우선 선택할 @type (소문자 비교)
+ARTICLE_JSONLD_TYPES = frozenset({
+    "newsarticle",
+    "reportagenewsarticle",
+    "article",
+    "analysisnewsarticle",
+    "opinionnewsarticle",
+    "reviewnewsarticle",
+})
+
+# <meta> property/name 우선순위 (소문자 비교)
+META_PUBLISHED_KEYS = (
+    "article:published_time",
+    "og:article:published_time",
+    "dd:published_time",
+    "parsely-pub-date",
+    "pubdate",
+)
+META_MODIFIED_KEYS = (
+    "article:modified_time",
+    "og:article:modified_time",
+    "og:updated_time",
+    "dd:modified_time",
+)
+
+# ISO-8601 및 국내 언론사 날짜·시각 문자열 패턴 (반드시 시:분 HH:MM 포함; 일자 전용 문자열 제외)
+_DATETIME_TEXT_PATTERN = re.compile(
+    r"^(?P<year>\d{4})[.\-/](?P<month>\d{1,2})[.\-/](?P<day>\d{1,2})"
+    r"[T\s]+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.\d+)?)?"
+    r"(?:\s*(?P<tz>Z|z|[+-]\d{2}:?\d{2}))?$"
+)
+_JSONLD_TYPE_ATTR_RE = re.compile(r"application/ld\+json", re.IGNORECASE)
+_JSONLD_DATE_PUBLISHED_RE = re.compile(r'"datePublished"\s*:\s*"([^"]*)"')
+_JSONLD_DATE_MODIFIED_RE = re.compile(r'"dateModified"\s*:\s*"([^"]*)"')
 
 
 def pick_desktop_user_agent(ua) -> str:
@@ -234,6 +274,228 @@ def strip_reporter_suffix(text: str) -> str:
         return text
     words = text.rsplit(maxsplit=1)
     return words[0] if len(words) > 1 else text.removesuffix("기자")
+
+
+@dataclass(frozen=True)
+class ArticleTimestamps:
+    """기사 상세·목록 페이지에서 추출한 정규화 KST ISO-8601 시각 쌍."""
+
+    published_at: str | None = None
+    modified_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ArticleDetail:
+    """상세 페이지 1회 요청에서 추출한 본문 및 시각 메타데이터."""
+
+    content: str
+    published_at: str | None = None
+    modified_at: str | None = None
+
+
+def format_kst_iso(value: dt.datetime | None) -> str | None:
+    """
+    datetime 객체를 ISO-8601 KST 초 단위 문자열('YYYY-MM-DDTHH:MM:SS+09:00')로 변환합니다.
+    None 이거나 연도가 MIN_VALID_YEAR(1990) 미만(예: 파싱 실패 기준값 1970-01-01)이면 None 을 돌려줍니다.
+    naive datetime 은 KST(+09:00)로 간주하고, aware datetime 은 KST 로 변환합니다.
+    """
+    if not isinstance(value, dt.datetime):
+        return None
+    if value.year < MIN_VALID_YEAR:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        localized = value.replace(tzinfo=KST_OFFSET)
+    else:
+        localized = value.astimezone(KST_OFFSET)
+    if localized.year < MIN_VALID_YEAR:
+        return None
+    return localized.isoformat(timespec="seconds")
+
+
+def parse_iso_datetime_kst(raw: str | None) -> str | None:
+    """
+    ISO-8601 또는 국내 언론사 날짜·시각 문자열을 KST 초 단위 ISO-8601 로 정규화합니다.
+    - '2026-12-23T17:09:05+09:00', '2026-12-23T08:09:05Z', '2026-12-23 17:09:05',
+      '2026.12.24 12:53', '2026/12/07 21:44' 등을 지원합니다.
+    - 시간(HH:MM)이 없는 일자 전용 문자열('2026-12-23' 등), 빈 문자열, 파싱 불가 문자열,
+      연도 < MIN_VALID_YEAR 는 None 을 돌려줍니다.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    match = _DATETIME_TEXT_PATTERN.match(text)
+    if not match:
+        return None
+
+    year = int(match.group("year"))
+    month = int(match.group("month"))
+    day = int(match.group("day"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute"))
+    second = int(match.group("second") or 0)
+    tz_raw = match.group("tz")
+
+    if tz_raw is None:
+        tzinfo = KST_OFFSET
+    elif tz_raw in ("Z", "z"):
+        tzinfo = dt.timezone.utc
+    else:
+        sign = 1 if tz_raw[0] == "+" else -1
+        tz_digits = tz_raw[1:].replace(":", "")
+        tz_hour = int(tz_digits[:2])
+        tz_minute = int(tz_digits[2:4])
+        if tz_hour > 23 or tz_minute > 59:
+            return None
+        tzinfo = dt.timezone(dt.timedelta(hours=sign * tz_hour, minutes=sign * tz_minute))
+
+    try:
+        parsed = dt.datetime(year, month, day, hour, minute, second, tzinfo=tzinfo)
+    except ValueError:
+        return None
+    return format_kst_iso(parsed)
+
+
+def _is_article_jsonld_node(node: dict) -> bool:
+    """JSON-LD 객체의 @type 이 기사 계열(NewsArticle 등)인지 판별합니다."""
+    raw_type = node.get("@type")
+    if isinstance(raw_type, str):
+        return raw_type.strip().lower() in ARTICLE_JSONLD_TYPES
+    if isinstance(raw_type, list):
+        return any(isinstance(t, str) and t.strip().lower() in ARTICLE_JSONLD_TYPES for t in raw_type)
+    return False
+
+
+def _iter_jsonld_dicts(payload):
+    """단일 dict, 최상위 list, @graph 배열을 재귀 순회해 모든 dict 노드를 방출합니다."""
+    if isinstance(payload, dict):
+        yield payload
+        graph = payload.get("@graph")
+        if isinstance(graph, list):
+            for item in graph:
+                yield from _iter_jsonld_dicts(item)
+    elif isinstance(payload, list):
+        for item in payload:
+            yield from _iter_jsonld_dicts(item)
+
+
+def extract_jsonld_timestamps(soup) -> ArticleTimestamps:
+    """
+    HTML 의 <script type="application/ld+json"> 블록에서 datePublished 와 dateModified 를 추출합니다.
+    @type 이 기사 계열(NewsArticle 등)인 노드를 우선하며, CMS 이스케이프 오류로 json.loads 가
+    실패한 블록은 정규식 폴백으로 datePublished/dateModified 를 안전하게 추출합니다.
+    """
+    if soup is None:
+        return ArticleTimestamps()
+
+    article_nodes: list[dict] = []
+    other_nodes: list[dict] = []
+    fallback_texts: list[str] = []
+
+    for script in soup.find_all("script", attrs={"type": _JSONLD_TYPE_ATTR_RE}):
+        raw_text = (script.string or script.get_text() or "").strip()
+        if not raw_text:
+            continue
+        try:
+            payload = json.loads(raw_text, strict=False)
+        except (ValueError, TypeError):
+            fallback_texts.append(raw_text)
+            continue
+        for node in _iter_jsonld_dicts(payload):
+            if "datePublished" not in node and "dateModified" not in node:
+                continue
+            if _is_article_jsonld_node(node):
+                article_nodes.append(node)
+            else:
+                other_nodes.append(node)
+
+    published_at: str | None = None
+    modified_at: str | None = None
+
+    for node in article_nodes + other_nodes:
+        if published_at is None:
+            published_at = parse_iso_datetime_kst(node.get("datePublished"))
+        if modified_at is None:
+            modified_at = parse_iso_datetime_kst(node.get("dateModified"))
+        if published_at is not None and modified_at is not None:
+            break
+
+    if published_at is None or modified_at is None:
+        for raw_text in fallback_texts:
+            if published_at is None:
+                m_pub = _JSONLD_DATE_PUBLISHED_RE.search(raw_text)
+                if m_pub:
+                    published_at = parse_iso_datetime_kst(m_pub.group(1))
+            if modified_at is None:
+                m_mod = _JSONLD_DATE_MODIFIED_RE.search(raw_text)
+                if m_mod:
+                    modified_at = parse_iso_datetime_kst(m_mod.group(1))
+            if published_at is not None and modified_at is not None:
+                break
+
+    return ArticleTimestamps(published_at=published_at, modified_at=modified_at)
+
+
+def extract_meta_timestamps(soup) -> ArticleTimestamps:
+    """
+    HTML <meta> 태그(property/name 대소문자 무시)에서 작성·수정 시각을 우선순위대로 추출합니다.
+    일자 전용 메타(예: DC.date.issued)는 제외합니다.
+    """
+    if soup is None:
+        return ArticleTimestamps()
+
+    meta_values: dict[str, list[str]] = {}
+    for tag in soup.find_all("meta"):
+        content = tag.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        for attr in ("property", "name"):
+            key = tag.get(attr)
+            if isinstance(key, str) and key.strip():
+                meta_values.setdefault(key.strip().lower(), []).append(content)
+
+    def _pick(keys: tuple[str, ...]) -> str | None:
+        for key in keys:
+            for value in meta_values.get(key, ()):
+                normalized = parse_iso_datetime_kst(value)
+                if normalized is not None:
+                    return normalized
+        return None
+
+    return ArticleTimestamps(
+        published_at=_pick(META_PUBLISHED_KEYS),
+        modified_at=_pick(META_MODIFIED_KEYS),
+    )
+
+
+def extract_article_timestamps(
+    soup,
+    *,
+    dom_published_at: str | None = None,
+    dom_modified_at: str | None = None,
+    fallback_published_at: str | None = None,
+) -> ArticleTimestamps:
+    """
+    기사 작성 시각과 수정 시각을 필드별로 독립 결합합니다.
+      - published_at: 1순위 JSON-LD -> 2순위 <meta> -> 3순위 DOM -> 4순위 목록 폴백
+      - modified_at : 1순위 JSON-LD -> 2순위 <meta> -> 3순위 DOM -> None
+    """
+    jsonld = extract_jsonld_timestamps(soup)
+    meta = extract_meta_timestamps(soup)
+
+    published_at = (
+        jsonld.published_at
+        or meta.published_at
+        or parse_iso_datetime_kst(dom_published_at)
+        or parse_iso_datetime_kst(fallback_published_at)
+    )
+    modified_at = (
+        jsonld.modified_at
+        or meta.modified_at
+        or parse_iso_datetime_kst(dom_modified_at)
+    )
+    return ArticleTimestamps(published_at=published_at, modified_at=modified_at)
 
 
 @dataclass(frozen=True)
