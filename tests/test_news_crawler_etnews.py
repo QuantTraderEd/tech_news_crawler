@@ -94,7 +94,7 @@ def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, tmp_path):
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
-    MockCrawler.return_value.fetch_article_content.return_value = content
+    MockCrawler.return_value.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(content=content)
     mock_sleep = mocker.patch('src.services.news_crawler_etnews.time.sleep')
     caplog.set_level("INFO", logger=news_crawler_etnews.logger.name)
 
@@ -418,8 +418,10 @@ def test_main_saves_articles_and_logs_summary(mocker, mock_get, run_main, crawle
     mock_randint = mocker.patch('src.services.news_crawler_etnews.random.randint', side_effect=[1, 3])
 
     assert run_main() == ("etnews_electronics_articles.json", [
-        {"title": "지어낸 기사 제목 101", "url": SITE_URL + "101", "published_date": "2025-06-28", "content": ARTICLE_TEXT},
-        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-27", "content": ""},
+        {"title": "지어낸 기사 제목 101", "url": SITE_URL + "101", "published_date": "2025-06-28",
+         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT},
+        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-27",
+         "published_at": "2025-06-27T00:00:00+09:00", "modified_at": None, "content": ""},
     ])
     assert mock_randint.call_args_list == [call(1, 3)] * 2
     assert mock_sleep.call_args_list == [call(1), call(3)]
@@ -447,7 +449,8 @@ def test_main_continues_when_list_page_cannot_be_parsed(mock_get, run_main, craw
     mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
 
     assert run_main() == ("etnews_electronics_articles.json", [
-        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-28", "content": ARTICLE_TEXT}])
+        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-28",
+         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT}])
     assert parse_errors(crawler_log) == ["Error parsing page 1: 'href'"]
     assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건" in messages(crawler_log, "INFO")
 
@@ -787,7 +790,8 @@ def test_main_without_delay_keeps_sleeps_and_logs(
     mocker.patch('src.services.news_crawler_etnews.random.randint', side_effect=[3])
 
     assert run_main() == ("etnews_electronics_articles.json", [
-        {"title": "지어낸 기사 제목 101", "url": article_url, "published_date": "2025-06-28", "content": ARTICLE_TEXT}])
+        {"title": "지어낸 기사 제목 101", "url": article_url, "published_date": "2025-06-28",
+         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT}])
 
     assert requested_urls(mock_get) == [page_url(1), page_url(2), article_url, article_url]
     assert mock_sleep.call_args_list == [call(2), call(3)]
@@ -960,3 +964,63 @@ def test_table_and_script_in_body_are_removed_with_subtitle(mock_get, crawler):
     mock_get.return_value = make_response(article_page(ARTICLE_HEADER, SUBTITLE_H3, article_body(inner)))
 
     assert crawler.fetch_article_content(ARTICLE_URL) == SUBTITLE_TEXT + "\n" + ARTICLE_TEXT
+
+
+# --- F4-1: ETNews 작성·수정 시각 추출 및 폴백 ---
+
+def test_fetch_article_detail_extracts_jsonld_modified_and_ignores_dc_date(mock_get, crawler):
+    """ETNews 상세 JSON-LD 에서 작성·수정 시각을 추출하고 일자 전용 DC.date.issued 는 무시한다."""
+    html = """
+    <html><head>
+      <meta name="DC.date.issued" content="2026-12-23">
+      <meta property="article:published_time" content="2026-12-23T17:16:01+09:00">
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-23T17:16:01+09:00", "dateModified": "2026-12-24T10:34:37+09:00"}
+      </script>
+    </head><body>
+      <div class="timewrap"><div class="time"><time>발행일 : 2026-12-23 17:16</time></div></div>
+      <h3>부제</h3>
+      <div class="article_body"><p>본문</p></div>
+    </body></html>
+    """
+    mock_get.return_value = make_response(html)
+
+    detail = crawler.fetch_article_detail(ARTICLE_URL)
+
+    assert detail == news_crawler_common.ArticleDetail(
+        content="부제\n본문",
+        published_at="2026-12-23T17:16:01+09:00",
+        modified_at="2026-12-24T10:34:37+09:00",
+    )
+    assert mock_get.call_count == 1
+
+
+def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_list_time(mock_get, run_main):
+    """JSON-LD/meta 가 없으면 DOM time 태그를 쓰고, 상세 요청이 실패해도 목록 published_at 은 유지된다."""
+    html_dom_only = (
+        '<html><head><meta name="DC.date.issued" content="2025-06-28"></head><body>'
+        '<div class="timewrap"><div class="time"><time>발행일 : 2025-06-28 10:15</time></div></div>'
+        '<div class="article_body"><p>DOM 본문</p></div></body></html>'
+    )
+    def fake_get(url, **kwargs):
+        if url == page_url(1):
+            return make_response(list_page(list_item(101, "2025-06-28 10:00"), list_item(102, "2025-06-27 18:30")))
+        if url == page_url(2):
+            return make_response(LAST_PAGE)
+        if url == SITE_URL + "101":
+            return make_response(html_dom_only)
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    _, saved = run_main()
+
+    assert saved[0]["published_date"] == "2025-06-28"
+    assert saved[0]["published_at"] == "2025-06-28T10:15:00+09:00"
+    assert saved[0]["modified_at"] is None
+    assert saved[0]["content"] == "DOM 본문"
+    # 상세 요청 실패 시 목록 분 단위 시각 폴백 유지
+    assert saved[1]["published_date"] == "2025-06-27"
+    assert saved[1]["published_at"] == "2025-06-27T18:30:00+09:00"
+    assert saved[1]["modified_at"] is None
+    assert saved[1]["content"] == REQUEST_FAIL_TEXT

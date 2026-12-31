@@ -176,9 +176,11 @@ def test_fetch_articles_reads_section_list(mock_get, ranged_crawler):
 
     assert articles == [
         {"title": "단독 가나전자, 새 공장 착공", "url": "https://www.thelec.kr/news/articleView.html?idxno=101",
-         "published_date": "2026-12-24", "author": "문가나", "content": ""},
+         "published_date": "2026-12-24", "published_at": "2026-12-24T12:50:00+09:00", "modified_at": None,
+         "author": "문가나", "content": ""},
         {"title": "다라소재 시제품 공개", "url": "https://www.thelec.kr/news/articleView.html?idxno=102",
-         "published_date": "2026-12-22", "author": "편집부", "content": ""},
+         "published_date": "2026-12-22", "published_at": "2026-12-22T00:00:00+09:00", "modified_at": None,
+         "author": "편집부", "content": ""},
     ]
     # 날짜·섹션을 확인하려고 기사 화면을 따로 받지 않는다
     assert requested_urls(mock_get) == [BASE_URL + "&page=1", BASE_URL + "&page=2"]
@@ -490,9 +492,14 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고 SectionCollectResult 를 반환한다."""
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
-        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01',
+         'published_at': '2024-01-01T10:00:00+09:00', 'modified_at': None, 'content': ''}
     ]
-    mock_crawler_instance.fetch_article_content.return_value = "Full article content."
+    mock_crawler_instance.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(
+        content="Full article content.",
+        published_at="2024-01-01T10:00:23+09:00",
+        modified_at="2024-01-01T10:03:22+09:00",
+    )
     MockCrawler.return_value = mock_crawler_instance
 
     result = thelec_main(target_section="반도체", base_ymd="20240101")
@@ -503,10 +510,17 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     )
     mock_crawler_instance.set_target_date_range.assert_called_once()
     mock_crawler_instance.fetch_articles.assert_called_once_with(pages=THELEC_MAX_PAGES)
-    mock_crawler_instance.fetch_article_content.assert_called_once_with('http://fake.url')
+    mock_crawler_instance.fetch_article_detail.assert_called_once_with('http://fake.url')
 
     expected_filepath = os.path.join(pjt_home_path, 'data', 'thelec_semiconductor_articles.json')
-    expected_data = [{'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': 'Full article content.'}]
+    expected_data = [{
+        'title': 'Test Article',
+        'url': 'http://fake.url',
+        'published_date': '2024-01-01',
+        'published_at': '2024-01-01T10:00:23+09:00',
+        'modified_at': '2024-01-01T10:03:22+09:00',
+        'content': 'Full article content.',
+    }]
     mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
     assert result == news_crawler_common.SectionCollectResult(
         media="thelec",
@@ -538,7 +552,7 @@ def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_a
     MockCrawler.return_value.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
     ]
-    MockCrawler.return_value.fetch_article_content.return_value = content
+    MockCrawler.return_value.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(content=content)
     caplog.set_level("INFO", logger=news_crawler_thelec.logger.name)
 
     result = thelec_main(target_section="반도체", base_ymd="20240101", data_dir=str(tmp_path))
@@ -574,8 +588,10 @@ def test_main_saves_articles_and_logs_summary(mock_get, run_main, crawler_log):
 
     assert saved == [
         {"title": "지어낸 기사 제목 101", "url": ARTICLE_URL + "101", "published_date": "2026-12-24",
+         "published_at": "2026-12-24T09:30:00+09:00", "modified_at": None,
          "author": "홍길동", "content": ARTICLE_TEXT},
         {"title": "지어낸 기사 제목 102", "url": ARTICLE_URL + "102", "published_date": "2026-12-22",
+         "published_at": "2026-12-22T08:00:00+09:00", "modified_at": None,
          "author": "홍길동", "content": ""},
     ]
     summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
@@ -892,3 +908,83 @@ def test_thelec_requests_do_not_wait_even_when_request_delay_is_on(monkeypatch, 
 
     assert mock_get.call_count == 3
     mock_sleep.assert_not_called()
+
+
+# --- F4-1: 디일렉 작성·수정 시각 추출(회원 전용 포함) 및 폴백 ---
+
+def test_fetch_article_detail_member_only_still_extracts_timestamps(mock_get, crawler):
+    """회원 전용 기사(content=='')라도 상세 HTML 의 JSON-LD 작성·수정 시각을 정상 추출한다."""
+    html = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-15T17:00:23+09:00", "dateModified": "2026-12-15T17:03:22+09:00"}
+      </script>
+    </head><body>
+      <ul class="breadcrumbs">
+        <li class="info-update">업데이트 2026.12.15 17:03<div class="info-update-origin">입력 2026.12.15 17:00</div></li>
+      </ul>
+      <article id="article-view-content-div"><p>회원전용기사입니다.</p><a href="/member/login.html">로그인</a></article>
+    </body></html>
+    """
+    mock_get.return_value = make_response(html)
+
+    detail = crawler.fetch_article_detail(ARTICLE_URL + "65744")
+
+    assert detail == news_crawler_common.ArticleDetail(
+        content="",
+        published_at="2026-12-15T17:00:23+09:00",
+        modified_at="2026-12-15T17:03:22+09:00",
+    )
+    assert mock_get.call_count == 1
+
+
+def test_fetch_article_detail_dom_fallback_updated_and_plain(mock_get, crawler):
+    """JSON-LD 가 없을 때 li.info-update 와 일반 입력 li 에서 DOM 작성·수정 시각을 추출한다."""
+    html_updated = """
+    <html><body>
+      <ul class="breadcrumbs">
+        <li class="info-name">문슬예 기자</li>
+        <li class="info-update">업데이트 2026.12.24 12:53<div class="info-update-origin">입력 2026.12.24 12:50</div></li>
+      </ul>
+      <article id="article-view-content-div"><p>업데이트 본문</p></article>
+    </body></html>
+    """
+    html_plain = """
+    <html><body>
+      <ul class="breadcrumbs">
+        <li>입력 2026.12.22 15:45</li>
+      </ul>
+      <article id="article-view-content-div"><p>일반 본문</p></article>
+    </body></html>
+    """
+    mock_get.side_effect = [make_response(html_updated), make_response(html_plain)]
+
+    assert crawler.fetch_article_detail(ARTICLE_URL + "1") == news_crawler_common.ArticleDetail(
+        content="업데이트 본문",
+        published_at="2026-12-24T12:50:00+09:00",
+        modified_at="2026-12-24T12:53:00+09:00",
+    )
+    assert crawler.fetch_article_detail(ARTICLE_URL + "2") == news_crawler_common.ArticleDetail(
+        content="일반 본문",
+        published_at="2026-12-22T15:45:00+09:00",
+        modified_at=None,
+    )
+
+
+def test_main_preserves_list_published_at_on_detail_request_failure(mock_get, run_main):
+    """상세 요청이 네트워크 오류로 실패해도 목록에서 얻은 published_at 은 유지되고 modified_at 은 None 이다."""
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            if url.endswith("page=1"):
+                return make_response(list_page(list_item(101, "12-24 12:50")))
+            return make_response(list_page(list_item(102, OUT_OF_RANGE)))
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    saved = run_main()
+
+    assert saved[0]["published_date"] == "2026-12-24"
+    assert saved[0]["published_at"] == "2026-12-24T12:50:00+09:00"
+    assert saved[0]["modified_at"] is None
+    assert saved[0]["content"].startswith("네트워크 오류:")

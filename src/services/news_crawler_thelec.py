@@ -154,6 +154,8 @@ class ThelecNewsCrawler:
                     "title": title,
                     "url": article_url,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
                     "content": ""
                 })
@@ -239,14 +241,50 @@ class ThelecNewsCrawler:
         self._guard.record(True)
         return response
 
-    def fetch_article_content(self, article_url: str) -> str:
+    @staticmethod
+    def _extract_dom_timestamps(soup) -> tuple[str | None, str | None]:
+        """디일렉 상세 화면 ul.breadcrumbs / li.info-update 에서 입력·업데이트 시각 문자열을 보조 추출합니다."""
+        dom_pub: str | None = None
+        dom_mod: str | None = None
+
+        update_li = soup.select_one('ul.breadcrumbs li.info-update') or soup.select_one('li.info-update')
+        if update_li:
+            origin_div = update_li.select_one('div.info-update-origin')
+            if origin_div:
+                m_pub = re.search(
+                    r"입력\s*:?\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)",
+                    origin_div.get_text(" ", strip=True),
+                )
+                if m_pub:
+                    dom_pub = m_pub.group(1)
+            m_mod = re.search(
+                r"(?:업데이트|수정)\s*:?\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)",
+                update_li.get_text(" ", strip=True),
+            )
+            if m_mod:
+                dom_mod = m_mod.group(1)
+
+        if dom_pub is None:
+            for li in soup.select('ul.breadcrumbs li'):
+                m_pub = re.search(
+                    r"입력\s*:?\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)",
+                    li.get_text(" ", strip=True),
+                )
+                if m_pub:
+                    dom_pub = m_pub.group(1)
+                    break
+
+        return dom_pub, dom_mod
+
+    def fetch_article_detail(self, article_url: str) -> news_crawler_common.ArticleDetail:
         """
-        개별 기사의 본문을 문단마다 한 줄로 가져옵니다.
-        회원 전용 기사는 "" 를, 본문을 받지 못하면 그 이유를 적은 문구를 돌려줍니다.
-        (문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
+        개별 기사 상세 페이지를 1회 요청해 본문과 작성·수정 시각 메타데이터를 함께 추출합니다.
+        회원 전용 기사는 content="" 를 돌려주되, HTML 에 포함된 작성·수정 시각은 그대로 추출합니다.
+        본문을 받지 못하면 그 이유를 적은 문구를 content 에 담고 시각은 None 으로 돌려줍니다.
+        (실패 문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         """
         if self._guard.blocked:
-            return "네트워크 오류: 연속 실패로 요청을 건너뜀"
+            return news_crawler_common.ArticleDetail(content="네트워크 오류: 연속 실패로 요청을 건너뜀")
 
         logger.info(f"Fetching content for article: {article_url}")
 
@@ -255,34 +293,51 @@ class ThelecNewsCrawler:
             response.encoding = 'utf-8'
             soup = BeautifulSoup(response.text, 'html.parser')
 
+            dom_pub, dom_mod = self._extract_dom_timestamps(soup)
+            timestamps = news_crawler_common.extract_article_timestamps(
+                soup, dom_published_at=dom_pub, dom_modified_at=dom_mod
+            )
+
             content_area = (soup.select_one('#article-view-content-div')
                             or soup.select_one('[itemprop="articleBody"]'))
             if not content_area:
                 logger.warning(f"Could not find article content for {article_url}")
-                return "기사 내용을 찾을 수 없습니다."
+                content = "기사 내용을 찾을 수 없습니다."
+            else:
+                for unwanted in content_area(["script", "style", "iframe", "figure", "figcaption"]):
+                    unwanted.extract()
+                lines = news_crawler_common.extract_block_texts(content_area)
 
-            for unwanted in content_area(["script", "style", "iframe", "figure", "figcaption"]):
-                unwanted.extract()
-            lines = news_crawler_common.extract_block_texts(content_area)
+                has_login_link = content_area.select_one('a[href*="/member/login.html"]') is not None
+                if has_login_link or (lines and lines[0].startswith("회원전용기사")):
+                    logger.info(f"회원 전용 기사라 본문을 받지 못했습니다: {article_url}")
+                    content = ""
+                else:
+                    logger.info(f"Successfully fetched content for {article_url}")
+                    content = '\n'.join(lines)
 
-            has_login_link = content_area.select_one('a[href*="/member/login.html"]') is not None
-            if has_login_link or (lines and lines[0].startswith("회원전용기사")):
-                logger.info(f"회원 전용 기사라 본문을 받지 못했습니다: {article_url}")
-                return ""
-
-            logger.info(f"Successfully fetched content for {article_url}")
-            return '\n'.join(lines)
+            return news_crawler_common.ArticleDetail(
+                content=content,
+                published_at=timestamps.published_at,
+                modified_at=timestamps.modified_at,
+            )
 
         except requests.RequestException as e:
             msg = traceback.format_exc()
             logger.error(msg)
             logger.error(f"Network error fetching {article_url}: {e}")
-            return f"네트워크 오류: {e}"
+            return news_crawler_common.ArticleDetail(content=f"네트워크 오류: {e}")
         except Exception as e:
             msg = traceback.format_exc()
             logger.error(msg)
             logger.error(f"Error parsing content from {article_url}: {e}")
-            return f"파싱 오류: {e}"
+            return news_crawler_common.ArticleDetail(content=f"파싱 오류: {e}")
+
+    def fetch_article_content(self, article_url: str) -> str:
+        """
+        개별 기사의 본문을 문단마다 한 줄로 가져옵니다. (fetch_article_detail 호환 래퍼)
+        """
+        return self.fetch_article_detail(article_url).content
 
 
 def main(
@@ -333,9 +388,14 @@ def main(
             logger.info(f"URL: {article['url']}")
             logger.info(f"Published Date: {article['published_date']}")
 
-            content = crawler.fetch_article_content(article['url'])
-            logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
-            article['content'] = content
+            detail = crawler.fetch_article_detail(article['url'])
+            logger.info(f"Content Snippet (first 100 chars): {detail.content[:100]}...")
+            article['content'] = detail.content
+            if detail.published_at:
+                article['published_at'] = detail.published_at
+            else:
+                article.setdefault('published_at', None)
+            article['modified_at'] = detail.modified_at
 
     # 뉴스 데이터 json 파일로 원자적 저장
     output_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
