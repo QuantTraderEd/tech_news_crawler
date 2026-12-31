@@ -427,6 +427,8 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
         results.append({
             "title": news_title,
             "date": news_item.get('published_date', 'N/A'),
+            "published_at": news_item.get('published_at'),
+            "modified_at": news_item.get('modified_at'),
             "url":  news_url,
             "summary": summary
         })

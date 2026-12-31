@@ -846,8 +846,22 @@ def test_main_saved_json_unchanged_by_log_changes(main_env, mock_models):
     news_summarizer.main("20250628")
 
     assert json.loads(output_path.read_text(encoding="utf-8")) == [
-        {"title": "실패할 기사", "date": "2025-06-28", "url": "https://etnews.com/fail", "summary": "요약 실패: boom"},
-        {"title": long_title, "date": "2025-06-27", "url": "https://zdnet.co.kr/long", "summary": "* 줄1\n* 줄2"},
+        {
+            "title": "실패할 기사",
+            "date": "2025-06-28",
+            "published_at": None,
+            "modified_at": None,
+            "url": "https://etnews.com/fail",
+            "summary": "요약 실패: boom",
+        },
+        {
+            "title": long_title,
+            "date": "2025-06-27",
+            "published_at": None,
+            "modified_at": None,
+            "url": "https://zdnet.co.kr/long",
+            "summary": "* 줄1\n* 줄2",
+        },
     ]
     assert "..." not in json.loads(output_path.read_text(encoding="utf-8"))[1]["title"]
     upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
@@ -1083,6 +1097,8 @@ def test_client_dependency_injection_without_config_json(main_env, monkeypatch):
     assert saved == [{
         "title": "주입 기사",
         "date": "2025-06-28",
+        "published_at": None,
+        "modified_at": None,
         "url": "https://zdnet.co.kr/di",
         "summary": "* 주입된 요약",
     }]
@@ -1308,8 +1324,15 @@ def test_build_reuse_summaries_without_arguments():
 ARTICLE_URL = "https://zdnet.co.kr/a"
 
 
-def _result(title, url, summary=BULLET_SUMMARY, date="2025-06-28"):
-    return {"title": title, "date": date, "url": url, "summary": summary}
+def _result(title, url, summary=BULLET_SUMMARY, date="2025-06-28", published_at=None, modified_at=None):
+    return {
+        "title": title,
+        "date": date,
+        "published_at": published_at,
+        "modified_at": modified_at,
+        "url": url,
+        "summary": summary,
+    }
 
 
 def _assert_counts(counts, **expected):
@@ -1922,7 +1945,7 @@ def test_main_does_not_need_gemini_client_when_all_reused(main_env, reuse_source
 
 
 def test_main_mixed_run_keeps_result_contract(main_env, reuse_source, mock_models):
-    """여러 경우가 섞여도 항목 키는 4개, 정렬은 (date, url) 역순이고 결과 파일을 한 번 업로드한다."""
+    """여러 경우가 섞여도 항목 키는 6개(published_at·modified_at 포함), 정렬은 (date, url) 역순이고 결과 파일을 한 번 업로드한다."""
     set_articles, output_path, upload = main_env
     expected = _set_mixed_run(set_articles, reuse_source, mock_models)
 
@@ -1930,7 +1953,7 @@ def test_main_mixed_run_keeps_result_contract(main_env, reuse_source, mock_model
 
     saved = _saved(output_path)
     assert saved == expected
-    assert all(set(item) == {"title", "date", "url", "summary"} for item in saved)
+    assert all(set(item) == {"title", "date", "published_at", "modified_at", "url", "summary"} for item in saved)
     sort_keys = [(item["date"], item["url"]) for item in saved]
     assert sort_keys == sorted(sort_keys, reverse=True)
     upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
@@ -2293,3 +2316,69 @@ def test_main_zero_valid_summaries_on_abort_protects_existing_file_and_raises(ma
     assert output_path.read_text(encoding="utf-8") == existing
     upload.assert_not_called()
     assert fake_sdk.models.generate_content.call_count == 1
+
+
+# --- F4-1: summarized_news.json 6키(published_at·modified_at) 확장 검증 ---
+
+def test_main_propagates_timestamps_and_refreshes_on_reuse_and_legacy_none(main_env, reuse_source, mock_models):
+    """신규·재사용 기사 모두 당일 최신 published_at/modified_at 을 기록하고, 과거 스키마(키 미보유)는 None 으로 호환된다."""
+    set_articles, output_path, upload = main_env
+    # 전일 요약 재사용 원본 (구형 4키 포맷)
+    reuse_source.sources[PREV_YMD] = [_entry("https://etnews.com/reused", "* 전일 요약")]
+    mock_models.generate_content.return_value = _ok_response("* 신규 요약")
+
+    set_articles("zdnet_semiconductor", [
+        {
+            "title": "신규 시각 기사",
+            "url": "https://zdnet.co.kr/new",
+            "published_date": "2026-12-23",
+            "published_at": "2026-12-23T17:09:05+09:00",
+            "modified_at": None,
+            "content": "충분한 신규 본문",
+        },
+        # 과거 구형 스키마(published_at/modified_at 키 없음)
+        _article("구형 스키마 기사", "https://zdnet.co.kr/legacy", published_date="2026-12-22"),
+    ])
+    set_articles("etnews_it", [
+        {
+            "title": "익일 수정된 재사용 기사",
+            "url": "https://etnews.com/reused",
+            "published_date": "2026-12-22",
+            "published_at": "2026-12-22T17:16:01+09:00",
+            "modified_at": "2026-12-23T10:34:37+09:00",
+            "content": "수정된 본문",
+        },
+    ])
+
+    news_summarizer.main(BASE_YMD)
+
+    # 재사용 기사는 Gemini 를 다시 호출하지 않음 (신규 2건만 호출)
+    assert mock_models.generate_content.call_count == 2
+    saved = _saved(output_path)
+    assert saved == [
+        _result(
+            "신규 시각 기사",
+            "https://zdnet.co.kr/new",
+            "* 신규 요약",
+            date="2026-12-23",
+            published_at="2026-12-23T17:09:05+09:00",
+            modified_at=None,
+        ),
+        _result(
+            "구형 스키마 기사",
+            "https://zdnet.co.kr/legacy",
+            "* 신규 요약",
+            date="2026-12-22",
+            published_at=None,
+            modified_at=None,
+        ),
+        _result(
+            "익일 수정된 재사용 기사",
+            "https://etnews.com/reused",
+            "* 전일 요약",
+            date="2026-12-22",
+            published_at="2026-12-22T17:16:01+09:00",
+            modified_at="2026-12-23T10:34:37+09:00",
+        ),
+    ]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)

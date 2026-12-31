@@ -181,8 +181,10 @@ class NewsCrawler_ZDNet:
                     "title": title,
                     "url": base_domain + article_link,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
-                    "content": ""  # 내용은 fetch_article_content에서 채움
+                    "content": ""  # 내용은 fetch_article_detail에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
@@ -209,8 +211,10 @@ class NewsCrawler_ZDNet:
                     "title": title,
                     "url": base_domain + article_link,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
-                    "content": ""  # 내용은 fetch_article_content에서 채움
+                    "content": ""  # 내용은 fetch_article_detail에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
@@ -244,8 +248,10 @@ class NewsCrawler_ZDNet:
                     "title": title,
                     "url": base_domain + article_link,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
-                    "content": ""  # 내용은 fetch_article_content에서 채움
+                    "content": ""  # 내용은 fetch_article_detail에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
@@ -315,27 +321,47 @@ class NewsCrawler_ZDNet:
         self._guard.record(True)
         return response
 
-    def fetch_article_content(self, article_url: str) -> str:
+    @staticmethod
+    def _extract_dom_timestamps(soup) -> tuple[str | None, str | None]:
+        """ZDNet 상세 화면 p.meta 에서 입력·수정 시각 문자열을 보조 추출합니다."""
+        meta_p = soup.select_one('p.meta')
+        if not meta_p:
+            return None, None
+        text = meta_p.get_text(" ", strip=True)
+        m_pub = re.search(r"입력\s*:\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", text)
+        m_mod = re.search(r"수정\s*:\s*(\d{4}[./-]\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", text)
+        return (
+            m_pub.group(1) if m_pub else None,
+            m_mod.group(1) if m_mod else None,
+        )
+
+    def fetch_article_detail(self, article_url: str) -> news_crawler_common.ArticleDetail:
         """
-        개별 기사의 본문을 문단마다 한 줄로 가져옵니다. 본문을 받지 못하면 그 이유를 적은 문구를 돌려줍니다.
-        (문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
+        개별 기사 상세 페이지를 1회 요청해 본문과 작성·수정 시각 메타데이터를 함께 추출합니다.
+        본문을 받지 못하면 그 이유를 적은 문구를 content 에 담고 시각은 None 으로 돌려줍니다.
+        (실패 문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         ZDNet Korea의 HTML 구조에 맞춰져 있습니다.
         """
         if self._guard.blocked:
-            return "요청 오류로 기사 내용을 찾을 수 없습니다."
+            return news_crawler_common.ArticleDetail(content="요청 오류로 기사 내용을 찾을 수 없습니다.")
 
         logger.info(f"Fetching content for article: {article_url}")
         try:
             response = self._request_article(article_url)
         except requests.exceptions.Timeout:
             logger.warning(f"Timeout occurred while fetching content for {article_url}")
-            return "타임아웃으로 기사 내용을 찾을 수 없습니다."
+            return news_crawler_common.ArticleDetail(content="타임아웃으로 기사 내용을 찾을 수 없습니다.")
         except requests.exceptions.RequestException as e:
             # 반환값은 기사 본문으로 저장되어 요약·메일까지 가므로 예외 메시지는 넣지 않고 로그에만 남긴다.
             logger.error(f"Request error occurred while fetching content for {article_url}: {e}")
-            return "요청 오류로 기사 내용을 찾을 수 없습니다."
+            return news_crawler_common.ArticleDetail(content="요청 오류로 기사 내용을 찾을 수 없습니다.")
 
         soup = BeautifulSoup(response.text, 'html.parser')
+
+        dom_pub, dom_mod = self._extract_dom_timestamps(soup)
+        timestamps = news_crawler_common.extract_article_timestamps(
+            soup, dom_published_at=dom_pub, dom_modified_at=dom_mod
+        )
 
         # 데스크톱 화면은 #articleBody, 모바일 화면은 div.sub_view_cont 가 본문 영역이다.
         content_div = soup.select_one('#articleBody')
@@ -357,11 +383,22 @@ class NewsCrawler_ZDNet:
 
             content = "\n".join(news_crawler_common.extract_block_texts(content_div))
             logger.info(f"Successfully fetched content for {article_url}")
-            return content
         else:
             logger.warning(
                 f"Could not find article content with selector '#articleBody' or 'div.sub_view_cont' for {article_url}")
-            return "기사 내용을 찾을 수 없습니다."
+            content = "기사 내용을 찾을 수 없습니다."
+
+        return news_crawler_common.ArticleDetail(
+            content=content,
+            published_at=timestamps.published_at,
+            modified_at=timestamps.modified_at,
+        )
+
+    def fetch_article_content(self, article_url: str) -> str:
+        """
+        개별 기사의 본문을 문단마다 한 줄로 가져옵니다. (fetch_article_detail 호환 래퍼)
+        """
+        return self.fetch_article_detail(article_url).content
 
 def main(
     target_section: str,
@@ -420,9 +457,14 @@ def main(
             logger.info(f"URL: {article['url']}")
             logger.info(f"Published Date: {article['published_date']}")
 
-            content = crawler.fetch_article_content(article['url'])
-            logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
-            article['content'] = content
+            detail = crawler.fetch_article_detail(article['url'])
+            logger.info(f"Content Snippet (first 100 chars): {detail.content[:100]}...")
+            article['content'] = detail.content
+            if detail.published_at:
+                article['published_at'] = detail.published_at
+            else:
+                article.setdefault('published_at', None)
+            article['modified_at'] = detail.modified_at
 
     # 뉴스 데이터 json 파일로 원자적 저장
     output_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")

@@ -894,3 +894,208 @@ def test_section_collect_result_is_frozen():
     assert result.article_count == 2
     with pytest.raises(AttributeError):
         result.article_count = 3
+
+
+# --- F4-1: 기사 작성·수정 시각 정규화 및 JSON-LD / <meta> / 통합 추출 ---
+
+def test_article_timestamps_and_detail_are_frozen():
+    """ArticleTimestamps 와 ArticleDetail 은 불변 dataclass 이다."""
+    ts = common.ArticleTimestamps(published_at="2026-12-24T12:50:56+09:00", modified_at=None)
+    detail = common.ArticleDetail(content="본문", published_at=ts.published_at, modified_at=ts.modified_at)
+    assert detail.content == "본문"
+    assert detail.published_at == "2026-12-24T12:50:56+09:00"
+    assert detail.modified_at is None
+    with pytest.raises(AttributeError):
+        ts.published_at = None
+    with pytest.raises(AttributeError):
+        detail.content = "변경"
+
+
+def test_format_kst_iso_handles_naive_aware_and_invalid():
+    """naive datetime 은 KST(+09:00)로, aware datetime 은 KST 로 변환하고 1990년 미만·None 은 None 을 돌려준다."""
+    import datetime as dt
+
+    import pytz
+
+    kst = pytz.timezone("Asia/Seoul")
+    assert common.format_kst_iso(dt.datetime(2026, 12, 24, 12, 50, 56)) == "2026-12-24T12:50:56+09:00"
+    assert common.format_kst_iso(kst.localize(dt.datetime(2026, 12, 24, 12, 50))) == "2026-12-24T12:50:00+09:00"
+    assert common.format_kst_iso(dt.datetime(2026, 12, 23, 8, 9, 5, tzinfo=dt.timezone.utc)) == "2026-12-23T17:09:05+09:00"
+    assert common.format_kst_iso(dt.datetime(2026, 12, 23, 17, 9, 5, 123456, tzinfo=common.KST_OFFSET)) == "2026-12-23T17:09:05+09:00"
+    assert common.format_kst_iso(dt.datetime(1970, 1, 1)) is None
+    assert common.format_kst_iso(dt.datetime(1989, 12, 31, 23, 59, 59)) is None
+    assert common.format_kst_iso(None) is None
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-12-23T17:09:05+09:00", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23T08:09:05Z", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23T08:09:05z", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23T08:09:05+00:00", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23T08:09:05.987654+0000", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23T17:09:05-05:00", "2026-12-24T07:09:05+09:00"),
+    ("2026-12-23 17:09:05", "2026-12-23T17:09:05+09:00"),
+    ("2026-12-23 17:09", "2026-12-23T17:09:00+09:00"),
+    ("2026.12.24 12:53", "2026-12-24T12:53:00+09:00"),
+    ("2026/12/07 21:44", "2026-12-07T21:44:00+09:00"),
+    ("  2026/12/7\xa09:05  ", "2026-12-07T09:05:00+09:00"),
+], ids=[
+    "iso_kst", "iso_utc_Z", "iso_utc_z", "iso_utc_offset", "iso_fractional_compact_tz",
+    "iso_negative_tz", "space_sec", "space_min", "dot_min", "slash_min", "nbsp_single_digit",
+])
+def test_parse_iso_datetime_kst_valid(raw, expected):
+    """지원 포맷의 날짜·시각 문자열을 ISO-8601 KST 초 단위로 정규화한다."""
+    assert common.parse_iso_datetime_kst(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    None,
+    "",
+    "   ",
+    "2026-12-23",
+    "2026.12.23",
+    "2026/12/23",
+    "0000-00-00 00:00:00",
+    "1970-01-01T00:00:00+09:00",
+    "2026-02-30T10:00:00+09:00",
+    "2026-12-23T25:00:00+09:00",
+    "2026-12-23T10:00:00+25:00",
+    "not-a-date",
+    12345,
+], ids=[
+    "none", "empty", "spaces", "date_only_dash", "date_only_dot", "date_only_slash",
+    "zero_date", "epoch_1970", "invalid_feb30", "invalid_hour", "invalid_tz", "garbage", "non_str",
+])
+def test_parse_iso_datetime_kst_rejects_invalid_and_date_only(raw):
+    """일자 전용 문자열, 빈 값, 비정상 날짜·오프셋, 1990년 미만 값은 None 으로 거른다."""
+    assert common.parse_iso_datetime_kst(raw) is None
+
+
+def test_extract_jsonld_timestamps_single_list_and_graph():
+    """단일 NewsArticle, 최상위 list, @graph, @type 리스트에서 datePublished/dateModified 를 추출한다."""
+    html_single = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-24T12:50:56+09:00", "dateModified": "2026-12-24T12:53:03+09:00"}
+      </script>
+    </head></html>
+    """
+    assert common.extract_jsonld_timestamps(BeautifulSoup(html_single, "html.parser")) == common.ArticleTimestamps(
+        published_at="2026-12-24T12:50:56+09:00",
+        modified_at="2026-12-24T12:53:03+09:00",
+    )
+
+    html_list_and_graph = """
+    <html><head>
+      <script type="application/ld+json">
+        [
+          {"@type": "WebPage", "datePublished": "2020-01-01T00:00:00+09:00"},
+          {"@graph": [
+            {"@type": "BreadcrumbList"},
+            {"@type": ["NewsArticle", "ReportageNewsArticle"],
+             "datePublished": "2026-12-07T15:07:07+09:00",
+             "dateModified": "2026-12-07T21:44:21+09:00"}
+          ]}
+        ]
+      </script>
+    </head></html>
+    """
+    # WebPage 보다 NewsArticle 노드가 우선 선택된다.
+    assert common.extract_jsonld_timestamps(BeautifulSoup(html_list_and_graph, "html.parser")) == common.ArticleTimestamps(
+        published_at="2026-12-07T15:07:07+09:00",
+        modified_at="2026-12-07T21:44:21+09:00",
+    )
+
+
+def test_extract_jsonld_timestamps_empty_modified_and_broken_json_fallback():
+    """dateModified 가 빈 문자열이면 None 이고, CMS 문법 오류로 JSON 파싱이 실패해도 정규식 폴백으로 추출한다."""
+    html_empty_mod = """
+    <script type="application/ld+json">
+      {"@type": "NewsArticle", "datePublished": "2026-12-23T17:09:05+09:00", "dateModified": ""}
+    </script>
+    """
+    assert common.extract_jsonld_timestamps(BeautifulSoup(html_empty_mod, "html.parser")) == common.ArticleTimestamps(
+        published_at="2026-12-23T17:09:05+09:00",
+        modified_at=None,
+    )
+
+    html_broken = """
+    <script type="application/ld+json">
+      {
+        "@type": "NewsArticle",
+        "headline": "따옴표 "이스케이프" 누락된 제목",
+        "datePublished": "2026-12-23T17:16:01+09:00",
+        "dateModified": "2026-12-24T10:34:37+09:00"
+      }
+    </script>
+    """
+    assert common.extract_jsonld_timestamps(BeautifulSoup(html_broken, "html.parser")) == common.ArticleTimestamps(
+        published_at="2026-12-23T17:16:01+09:00",
+        modified_at="2026-12-24T10:34:37+09:00",
+    )
+
+    assert common.extract_jsonld_timestamps(None) == common.ArticleTimestamps()
+
+
+def test_extract_meta_timestamps_priority_duplicates_and_ignores_date_only():
+    """<meta> 우선순위(article:* > dd:*), 대소문자 무시, 2중 태그 및 일자 전용 DC.date.issued 제외를 검증한다."""
+    html = """
+    <html><head>
+      <meta name="DC.date.issued" content="2026-12-23">
+      <meta property="dd:published_time" content="2026-12-23T17:09:00+09:00">
+      <meta property="ARTICLE:PUBLISHED_TIME" content="2026-12-23T17:09:05+09:00">
+      <meta property="article:published_time" content="2026-12-23 17:09:05">
+      <meta property="dd:modified_time" content="2026-12-23T18:20:30+09:00">
+    </head></html>
+    """
+    assert common.extract_meta_timestamps(BeautifulSoup(html, "html.parser")) == common.ArticleTimestamps(
+        published_at="2026-12-23T17:09:05+09:00",
+        modified_at="2026-12-23T18:20:30+09:00",
+    )
+
+    html_only_dc = '<meta name="DC.date.issued" content="2026-12-23">'
+    assert common.extract_meta_timestamps(BeautifulSoup(html_only_dc, "html.parser")) == common.ArticleTimestamps()
+    assert common.extract_meta_timestamps(None) == common.ArticleTimestamps()
+
+
+def test_extract_article_timestamps_independent_field_priority_and_fallbacks():
+    """published_at 과 modified_at 은 JSON-LD -> meta -> DOM -> 목록 폴백 순으로 필드별 독립 결합된다."""
+    # 1) JSON-LD 에 datePublished 만 있고 dateModified 가 비어 있으면 modified_at 은 <meta> 에서 보완
+    html_mixed = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@type": "NewsArticle", "datePublished": "2026-12-07T15:07:07+09:00", "dateModified": ""}
+      </script>
+      <meta property="dd:modified_time" content="2026-12-07T21:44:21+09:00">
+    </head></html>
+    """
+    assert common.extract_article_timestamps(
+        BeautifulSoup(html_mixed, "html.parser"),
+        dom_published_at="2026/12/07 15:07",
+        dom_modified_at="2026/12/07 21:44",
+        fallback_published_at="2026-12-07T15:07:00+09:00",
+    ) == common.ArticleTimestamps(
+        published_at="2026-12-07T15:07:07+09:00",
+        modified_at="2026-12-07T21:44:21+09:00",
+    )
+
+    # 2) JSON-LD·meta 가 모두 없으면 DOM 시각 사용
+    empty_soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+    assert common.extract_article_timestamps(
+        empty_soup,
+        dom_published_at="2026/12/07 15:07",
+        dom_modified_at="2026/12/07 21:44",
+        fallback_published_at="2026-12-07T15:00:00+09:00",
+    ) == common.ArticleTimestamps(
+        published_at="2026-12-07T15:07:00+09:00",
+        modified_at="2026-12-07T21:44:00+09:00",
+    )
+
+    # 3) DOM 마저 없으면 published_at 은 목록 폴백, modified_at 은 None
+    assert common.extract_article_timestamps(
+        empty_soup,
+        fallback_published_at="2026-12-07T15:00:00+09:00",
+    ) == common.ArticleTimestamps(
+        published_at="2026-12-07T15:00:00+09:00",
+        modified_at=None,
+    )
