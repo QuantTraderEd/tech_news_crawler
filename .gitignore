@@ -1,6 +1,10 @@
 .venv
 docs
 
+# 로컬 전용 에이전트 규칙·훅
+AGENTS.md
+.agents/
+
 # 로컬 전용 비밀 파일
 config.json
 .env
