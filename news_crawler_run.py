@@ -215,10 +215,17 @@ class RunResult:
             )
         if self.summary_result is not None:
             c = self.summary_result.counts
-            parts.append(
-                f"요약(재사용 {c['reused']}, 신규 {c['summarized']}, 실패 {c['failed']}, "
-                f"건너뜀 {c['no_content']})"
-            )
+            if self.summary_result.aborted:
+                parts.append(
+                    f"요약 조기 중단({self.summary_result.abort_reason_code}: "
+                    f"재사용 {c['reused']}, 신규 {c['summarized']}, 실패 {c['failed']}, "
+                    f"미요약 {c['aborted']}, 건너뜀 {c['no_content']})"
+                )
+            else:
+                parts.append(
+                    f"요약(재사용 {c['reused']}, 신규 {c['summarized']}, 실패 {c['failed']}, "
+                    f"건너뜀 {c['no_content']})"
+                )
         elif self.summary_error:
             parts.append(f"요약 실패({self.summary_error})")
         return "[배치 요약] " + " | ".join(parts)
@@ -658,6 +665,19 @@ def _run_summary_step(plan: ExecutionPlan, result: RunResult, work_dir: str) -> 
     except Exception as exc:
         result.summary_error = _format_error(exc)
         logger.error(f"[요약 단계] 뉴스 요약 실패: {result.summary_error}", exc_info=True)
+        return
+
+    if result.summary_result.aborted:
+        c = result.summary_result.counts
+        saved_valid = c["reused"] + c["summarized"]
+        aborted_count = c["aborted"]
+        result.summary_error = _safe_text(
+            f"요약 조기 중단({result.summary_result.abort_reason_code}): "
+            f"{result.summary_result.abort_reason} "
+            f"(유효 {saved_valid}건 보존, 미요약 {aborted_count}건)",
+            max_len=ERROR_TEXT_MAX,
+        )
+        logger.error(f"[요약 단계] {result.summary_error}")
 
 
 # ============================================================

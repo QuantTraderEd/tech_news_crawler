@@ -513,3 +513,130 @@ def test_clean_scrubs_webhook_url_token_truncated_prefix_and_query_strings():
     assert "SECRET123" not in cleaned
     assert "`" not in cleaned
     cleaned.encode("utf-8")  # 유효한 UTF-8 보장
+
+
+# ============================================================
+# I2-1 Stage 3: 요약 조기 중단 알림 · 서명 중복/분리 · 스크러빙 · 복구
+# ============================================================
+
+def _aborted_outcome(
+    *,
+    reason_code: str = "daily_quota_exhausted",
+    reason: str = "일일 할당량 소진: 429 Daily limit reached",
+    reused: int = 115,
+    summarized: int = 40,
+    failed: int = 1,
+    aborted: int = 85,
+    failed_urls: tuple = ("https://zdnet.co.kr/view/?no=202612310001",),
+    failed_section: str | None = None,
+):
+    items = [
+        runner.ItemResult("zdnet_semiconductor", "zdnet", "반도체", runner.SAVED, article_count=20),
+    ]
+    if failed_section:
+        items.append(
+            runner.ItemResult(failed_section, "thelec", "배터리", runner.FAILED, stage="crawl", error="TimeoutError: slow")
+        )
+    summary = news_summarizer.SummaryRunResult(
+        counts=Counter(read=reused + summarized + failed + aborted, reused=reused, summarized=summarized, failed=failed, aborted=aborted),
+        output_path="/tmp/summarized_news.json",
+        failed_urls=failed_urls,
+        aborted=True,
+        abort_reason_code=reason_code,
+        abort_reason=reason,
+    )
+    err = f"요약 조기 중단({reason_code}): {reason}"
+    res = runner.RunResult(date="20261231", items=items, summary_result=summary, summary_error=err)
+    return runner.RunOutcome(exit_code=1, result=res, error=err)
+
+
+def test_summary_abort_deduplicates_same_reason_separates_different_reasons_and_recovers():
+    """동일 사유 코드의 요약 조기 중단은 1회만 알리고(summary_warn 미중복), 다른 사유는 새로 알리며, 정상 완료 시 복구 알림을 보낸다."""
+    bucket = FakeBucket()
+    store = batch_alert.AlertStateStore(bucket=bucket)
+    sent = []
+
+    # 0) 초기 정상 실행
+    batch_alert.finish_batch_run(store, batch_alert.describe_run("exec-0", T0, _ok_outcome()), send=sent.append, now=T0)
+    sent.clear()
+
+    # 1) 첫 번째 요약 조기 중단 (daily_quota_exhausted) -> [실패] 1건만 발송, summary_warn 없음
+    t1 = T0 + dt.timedelta(days=1)
+    res1 = batch_alert.finish_batch_run(
+        store,
+        batch_alert.describe_run("exec-1", t1, _aborted_outcome()),
+        send=sent.append,
+        now=t1,
+    )
+    assert res1.notices == 1
+    assert len(sent) == 1
+    assert "[실패] 테크 뉴스 요약 조기 중단" in sent[0]
+    assert "daily_quota_exhausted" in sent[0]
+    assert "재사용 115건, 신규 40건 저장·업로드 완료 (중단 미요약 85건, 단건 실패 1건)" in sent[0]
+    assert "https://zdnet.co.kr/view/?no=202612310001" in sent[0]
+
+    # 2) 다음 날 동일 사유(daily_quota_exhausted) 반복 -> 중복 억제 (알림 0건, streak=2)
+    sent.clear()
+    t2 = t1 + dt.timedelta(days=1)
+    res2 = batch_alert.finish_batch_run(
+        store,
+        batch_alert.describe_run("exec-2", t2, _aborted_outcome(reused=100, summarized=10, aborted=90)),
+        send=sent.append,
+        now=t2,
+    )
+    assert res2.notices == 0
+    assert sent == []
+
+    # 3) 다른 사유(0건 중단 GeminiCircuitOpenError: [permission_or_billing]) -> 별도 서명으로 새 알림 (streak=3)
+    t3 = t2 + dt.timedelta(days=1)
+    zero_abort = _failed_outcome("GeminiCircuitOpenError: [permission_or_billing] 403 billing disabled")
+    res3 = batch_alert.finish_batch_run(
+        store,
+        batch_alert.describe_run("exec-3", t3, zero_abort),
+        send=sent.append,
+        now=t3,
+    )
+    assert res3.notices == 1
+    assert len(sent) == 1
+    assert "permission_or_billing" in sent[0]
+
+    # 4) 정상 완료 -> [복구] 알림 (3회 이어졌습니다)
+    sent.clear()
+    t4 = t3 + dt.timedelta(days=1)
+    batch_alert.finish_batch_run(
+        store,
+        batch_alert.describe_run("exec-4", t4, _ok_outcome()),
+        send=sent.append,
+        now=t4,
+    )
+    assert len(sent) == 1
+    assert "[복구]" in sent[0]
+    assert "3회 이어졌습니다" in sent[0]
+
+
+def test_summary_abort_with_section_failure_and_secret_scrubbing():
+    """일부 섹션 실패와 요약 조기 중단이 함께 나면 OUTCOME_FAILED 로 처리하고 실패 섹션과 시크릿 스크러빙을 모두 적용한다."""
+    bucket = FakeBucket()
+    store = batch_alert.AlertStateStore(bucket=bucket)
+    sent = []
+    batch_alert.finish_batch_run(store, batch_alert.describe_run("exec-0", T0, _ok_outcome()), send=sent.append, now=T0)
+    sent.clear()
+
+    t1 = T0 + dt.timedelta(days=1)
+    outcome = _aborted_outcome(
+        reason_code="auth_error",
+        reason=f"401 bad key near {WEBHOOK_SECRET} and token {WEBHOOK_TOKEN}",
+        failed_urls=("https://zdnet.co.kr/view/?no=77&api_key=LEAKED_KEY", WEBHOOK_SECRET),
+        failed_section="thelec_battery",
+    )
+    run = batch_alert.describe_run("exec-1", t1, outcome, webhook_url=WEBHOOK_SECRET)
+    assert run.outcome == batch_alert.OUTCOME_FAILED
+
+    batch_alert.finish_batch_run(store, run, send=sent.append, now=t1, webhook_url=WEBHOOK_SECRET)
+    assert len(sent) == 1
+    assert "[실패] 테크 뉴스 요약 조기 중단" in sent[0]
+    assert "thelec_battery" in sent[0]
+    assert "https://zdnet.co.kr/view/?no=77" in sent[0]
+    assert "LEAKED_KEY" not in sent[0]
+    assert WEBHOOK_SECRET not in sent[0]
+    assert WEBHOOK_TOKEN not in sent[0]
