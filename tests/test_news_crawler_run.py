@@ -12,6 +12,7 @@ import pytest
 import news_crawler_run as runner
 from src.services import (
     batch_alert,
+    gemini_client,
     gcs_upload_json,
     news_summarizer,
     gcs_download_json,
@@ -807,3 +808,108 @@ def test_end_to_end_local_pipeline_with_real_summarizer_and_atomic_files(tmp_pat
     assert all(item["summary"] == "* 핵심 요약 문장" for item in saved)
     sort_keys = [(item["date"], item["url"]) for item in saved]
     assert sort_keys == sorted(sort_keys, reverse=True)
+
+
+# ============================================================
+# I2-1 Stage 3: 요약 조기 중단(부분 저장 / 0건 중단) 종료 코드 및 알림 연계
+# ============================================================
+
+def test_summary_abort_with_partial_save_returns_exit_1_sends_abort_alert_and_recovers(mocker):
+    """부분 저장이 완료된 요약 조기 중단은 종료 코드 1 과 요약 중단 알림(중복 경고 없음)을 보내고, 정상 실행 시 복구 알림을 보낸다."""
+    t0 = dt.datetime(2026, 12, 31, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    _patch_all_crawlers(mocker)
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+
+    def aborted_summary(**kw):
+        return news_summarizer.SummaryRunResult(
+            counts=Counter(read=19, reused=10, summarized=3, failed=1, aborted=5, no_content=0),
+            output_path=os.path.join(kw["data_dir"], "summarized_news.json"),
+            failed_urls=("https://zdnet.co.kr/view/?no=1",),
+            aborted=True,
+            abort_reason_code=gemini_client.REASON_DAILY_QUOTA_EXHAUSTED,
+            abort_reason="일일 할당량 소진: 429 Daily limit reached",
+        )
+
+    mock_sum = mocker.patch.object(news_summarizer, "main", side_effect=aborted_summary)
+    sent = []
+
+    code1 = runner.run_batch(
+        ["--date", "20261231", "--sections", "zdnet_semiconductor"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-abort-1"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code1 == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    # enabled + failed(요약 조기 중단) 2건만 발송, 별도 summary_warn 없음
+    assert len(sent) == 2
+    assert "[알림 시작]" in sent[0]
+    assert "[실패] 테크 뉴스 요약 조기 중단" in sent[1]
+    assert "daily_quota_exhausted" in sent[1]
+    assert "재사용 10건, 신규 3건 저장·업로드 완료 (중단 미요약 5건, 단건 실패 1건)" in sent[1]
+    assert "--only-summary" in sent[1]
+    assert not any("[요약 경고]" in m for m in sent)
+
+    # 이어지는 정상 실행 -> 종료 코드 0 + 복구 알림
+    sent.clear()
+    mock_sum.side_effect = lambda **kw: _summary_result(kw["data_dir"], summarized=5, reused=13)
+    t1 = t0 + dt.timedelta(hours=1)
+    code2 = runner.run_batch(
+        ["--date", "20261231", "--sections", "zdnet_semiconductor"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-ok-2"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t1,
+    )
+
+    assert code2 == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[복구]" in sent[0]
+
+
+def test_summary_abort_zero_valid_raises_circuit_error_returns_exit_1_and_alerts(mocker):
+    """유효 요약 0건 중단으로 GeminiCircuitOpenError 가 전파되면 종료 코드 1 과 실패 알림을 보낸다."""
+    t0 = dt.datetime(2026, 12, 31, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    _patch_all_crawlers(mocker)
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer,
+        "main",
+        side_effect=gemini_client.GeminiCircuitOpenError(
+            gemini_client.REASON_PERMISSION_OR_BILLING,
+            "403 billing disabled",
+        ),
+    )
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20261231", "--sections", "zdnet_semiconductor"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-zero-abort"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 1
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert any("[실패]" in m and "GeminiCircuitOpenError" in m for m in sent)
+
+
+def test_run_result_summary_line_reflects_aborted_summary():
+    """RunResult.summary_line() 이 요약 조기 중단 사유 코드와 미요약 건수를 포함한다."""
+    summary = news_summarizer.SummaryRunResult(
+        counts=Counter(reused=10, summarized=2, failed=1, aborted=7, no_content=1),
+        output_path="/tmp/summarized_news.json",
+        aborted=True,
+        abort_reason_code="run_deadline_exceeded",
+        abort_reason="시간 한도 초과",
+    )
+    res = runner.RunResult(date="20261231", summary_result=summary, summary_error="요약 조기 중단")
+    line = res.summary_line()
+    assert "요약 조기 중단(run_deadline_exceeded:" in line
+    assert "미요약 7" in line

@@ -18,7 +18,7 @@ from google.auth import exceptions as auth_exceptions
 from google.genai import types, errors
 from google.api_core import exceptions as api_exceptions
 
-from src.services import news_summarizer
+from src.services import gemini_client, news_summarizer
 from src.services.gemini_config import GeminiConfigError
 from src.services.news_crawler_zdnet import NewsCrawler_ZDNet
 from src.services.news_crawler_etnews import NewsCrawlerEtnews
@@ -92,12 +92,13 @@ def _ok_response(text):
 
 @pytest.fixture
 def mock_models(mocker):
-    """news_summarizer.client 를 MagicMock 으로 바꾼다."""
+    """news_summarizer.client 를 MagicMock 으로 바꾸고 GeminiClient 의 재시도 대기를 비활성화한다."""
+    mocker.patch.object(gemini_client.time, "sleep")
     return mocker.patch.object(news_summarizer, 'client').models
 
 
 def test_summarize_news_request_arguments(mock_models):
-    """모델명, 프롬프트(제목·내용·문장 수), 요청 설정을 넘기고, 응답의 앞뒤 공백을 지운 요약을 돌려준다."""
+    """모델명, 프롬프트(제목·내용·문장 수), 동적 요청 설정(attempts=1, timeout=120s, 캐시 끔)을 넘기고 공백을 지운 요약을 돌려준다."""
     mock_models.generate_content.return_value = _ok_response("\n  * 요약 1\n* 요약 2  \n")
 
     assert news_summarizer.summarize_news(NEWS_ITEM, num_sentences=5) == "* 요약 1\n* 요약 2"
@@ -108,7 +109,11 @@ def test_summarize_news_request_arguments(mock_models):
     assert NEWS_ITEM["title"] in kwargs["contents"]
     assert NEWS_ITEM["content"] in kwargs["contents"]
     assert "5문장으로" in kwargs["contents"]
-    assert kwargs["config"] is news_summarizer.GEMINI_REQUEST_CONFIG
+    cfg = kwargs["config"]
+    assert cfg.http_options.timeout == 120_000
+    assert cfg.http_options.retry_options.attempts == 1
+    assert cfg.automatic_continuation is False
+    assert cfg.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
 
 
 def test_summarize_news_default_num_sentences_and_missing_fields(mock_models):
@@ -123,18 +128,20 @@ def test_summarize_news_default_num_sentences_and_missing_fields(mock_models):
 
 
 def test_request_config_values():
-    """시도당 120초(120000ms), 503 만 최대 4회 시도(1초 시작, 1.3배, 최대 10초, jitter 1), 자동 이어받기·캐시 쓰기 끔"""
+    """SDK 기본 재시도는 attempts=1 로 끄고(이중 재시도 차단), 실제 재시도·시간 한도·중단 설정은 GeminiClientConfig 가 가진다."""
     config = news_summarizer.GEMINI_REQUEST_CONFIG
     assert config.http_options.timeout == 120_000
-    retry = config.http_options.retry_options
-    assert retry.attempts == 4
-    assert retry.initial_delay == 1.0
-    assert retry.exp_base == 1.3
-    assert retry.max_delay == 10.0
-    assert retry.jitter == 1.0
-    assert retry.http_status_codes == [503]
+    assert config.http_options.retry_options.attempts == 1
     assert config.automatic_continuation is False
     assert config.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
+
+    client_cfg = gemini_client.GeminiClientConfig()
+    assert client_cfg.request_timeout_sec == 120.0
+    assert client_cfg.call_timeout_sec == 180.0
+    assert client_cfg.run_budget_sec == 900.0
+    assert client_cfg.max_attempts == 4
+    assert client_cfg.max_retry_delay_sec == 65.0
+    assert client_cfg.consecutive_transient_limit == 5
 
 
 @pytest.mark.parametrize("error, expected", [
@@ -238,13 +245,14 @@ class FakeSleep:
 
 @pytest.fixture
 def sdk_news(mocker, monkeypatch):
-    """news_summarizer.client 를 가짜 전송 계층을 쓰는 실제 genai.Client 로 바꾸고, SDK 재시도 대기를 기록만 하게 한다."""
+    """news_summarizer.client 를 가짜 전송 계층을 쓰는 실제 genai.Client 로 바꾸고, 재시도 대기를 기록만 하게 한다."""
     for name in ("GOOGLE_GENAI_HTTP_CLIENT", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_CLIENT_MODE",
                  "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_API_VERSION"):
         monkeypatch.delenv(name, raising=False)
 
     sdk_sleep = FakeSleep()
     mocker.patch.object(tenacity.nap, 'time', sdk_sleep)
+    mocker.patch.object(gemini_client.time, 'sleep', sdk_sleep.sleep)
     server = FakeGeminiServer()
     sdk_client = genai.Client(
         api_key=DUMMY_API_KEY,
@@ -256,10 +264,10 @@ def sdk_news(mocker, monkeypatch):
 
 
 def _assert_backoff(sleeps):
-    """SDK 재시도 대기: n 번째 대기는 1.3**(n-1) 초 + 0~1초 무작위 (최대 10초)"""
+    """GeminiClient 지수 백오프 대기: n 번째 대기는 2.0 * 2**(n-1) 초 + 0~1초 무작위 (최대 30초)"""
     for n, seconds in enumerate(sleeps, start=1):
-        base = 1.0 * 1.3 ** (n - 1)
-        assert base <= seconds <= min(base + 1.0, 10.0)
+        base = min(2.0 * (2.0 ** (n - 1)), 30.0)
+        assert base <= seconds <= min(base + 1.0, 30.0)
 
 
 def test_sdk_success_strips_and_sends_prompt(sdk_news):
@@ -307,38 +315,63 @@ def test_sdk_503_then_success(sdk_news):
     _assert_backoff(sdk_sleep.sleeps)
 
 
+def test_sdk_non_retryable_400_not_retried(sdk_news):
+    """일반 400(INVALID_ARGUMENT)은 재시도 없이 요청 1회 후 '요약 실패: 400 <메시지>' 를 돌려준다."""
+    server, sdk_sleep = sdk_news
+    server.respond(_http(400, _error_body(400, "INVALID_ARGUMENT", "Request contains an invalid argument.")))
+
+    result = news_summarizer.summarize_news(NEWS_ITEM)
+
+    assert result == "요약 실패: 400 Request contains an invalid argument."
+    assert len(server.requests) == 1
+    assert sdk_sleep.sleeps == []
+    assert "{" not in result and "'error'" not in result and "details" not in result
+
+
 @pytest.mark.parametrize("code, body, expected_message", [
-    (429, QUOTA_BODY, "You exceeded your current quota."),
-    (400, _error_body(400, "INVALID_ARGUMENT", "Request contains an invalid argument."),
-     "Request contains an invalid argument."),
     (500, _error_body(500, "INTERNAL", "An internal error has occurred."), "An internal error has occurred."),
     (504, _error_body(504, "DEADLINE_EXCEEDED", "Deadline expired before operation could complete."),
      "Deadline expired before operation could complete."),
-], ids=["429", "400", "500", "504"])
-def test_sdk_non_503_errors_not_retried(sdk_news, code, body, expected_message):
-    """503 이 아닌 API 오류는 요청 1회 후 '요약 실패: <코드> <메시지>'. 응답 본문 dict 는 문구에 넣지 않는다."""
+], ids=["500", "504"])
+def test_sdk_retryable_5xx_retried_up_to_four_requests(sdk_news, code, body, expected_message):
+    """500·504 등 일시 서버 오류는 최대 4회 재시도 후 '요약 실패: <코드> <메시지>' 를 돌려준다."""
     server, sdk_sleep = sdk_news
     server.respond(_http(code, body))
 
     result = news_summarizer.summarize_news(NEWS_ITEM)
 
     assert result == f"요약 실패: {code} {expected_message}"
-    assert len(server.requests) == 1
-    assert sdk_sleep.sleeps == []
+    assert len(server.requests) == 4
+    assert len(sdk_sleep.sleeps) == 3
+    _assert_backoff(sdk_sleep.sleeps)
+    assert "{" not in result and "'error'" not in result and "details" not in result
+
+
+def test_sdk_429_short_retry_info_retried_up_to_four_requests(sdk_news):
+    """단기 429(RPM, retryDelay=28s)는 RetryInfo + 지터만큼 대기하며 최대 4회 재시도한다."""
+    server, sdk_sleep = sdk_news
+    server.respond(_http(429, QUOTA_BODY))
+
+    result = news_summarizer.summarize_news(NEWS_ITEM)
+
+    assert result == "요약 실패: 429 You exceeded your current quota."
+    assert len(server.requests) == 4
+    assert len(sdk_sleep.sleeps) == 3
+    assert all(28.0 <= seconds <= 29.0 for seconds in sdk_sleep.sleeps)
     assert "{" not in result and "'error'" not in result and "details" not in result
 
 
 @pytest.mark.parametrize("transport_error, expected_requests", [
-    (httpx2.ReadTimeout("The read operation timed out"), 4),           # SDK 재시도 대상(TimeoutException)
-    (httpx2.ConnectTimeout("timed out"), 4),                           # SDK 재시도 대상(TimeoutException)
-    (httpx2.ConnectError("[Errno 111] Connection refused"), 4),        # SDK 재시도 대상(ConnectError)
-    (httpx2.ReadError("[Errno 104] Connection reset by peer"), 1),     # SDK 재시도 대상 아님
-    (httpx2.RemoteProtocolError("Server disconnected without sending a response."), 1),  # SDK 재시도 대상 아님
+    (httpx2.ReadTimeout("The read operation timed out"), 4),
+    (httpx2.ConnectTimeout("timed out"), 4),
+    (httpx2.ConnectError("[Errno 111] Connection refused"), 4),
+    (httpx2.ReadError("[Errno 104] Connection reset by peer"), 4),
+    (httpx2.RemoteProtocolError("Server disconnected without sending a response."), 4),
 ], ids=["read_timeout", "connect_timeout", "connect_error", "read_error", "remote_protocol_error"])
 def test_sdk_transport_errors(sdk_news, transport_error, expected_requests):
     """
-    retry_options 가 있으면 SDK 는 상태 코드와 상관없이 시간 초과·ConnectError 도 같은 횟수 안에서 재시도한다.
-    그 밖의 전송 계층 오류는 재시도하지 않는다. 어느 쪽이든 예외 대신 '요약 실패: <예외 메시지>' 를 돌려준다.
+    전송 계층 일시 오류(TimeoutException·ConnectError·ReadError·RemoteProtocolError)는
+    GeminiClient 가 최대 4회 재시도한 뒤 '요약 실패: <예외 메시지>' 를 돌려준다.
     """
     server, sdk_sleep = sdk_news
     server.respond(transport_error)
@@ -379,22 +412,28 @@ def test_sdk_does_not_follow_continuation(sdk_news):
     assert len(server.requests) == 1
 
 
-@pytest.mark.parametrize("failure", [
-    _http(503, OVERLOADED_BODY),
-    _http(400, _error_body(400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.")),
-    httpx2.ConnectError("[Errno 111] Connection refused"),
-], ids=["503", "400", "connect_error"])
-def test_sdk_api_key_not_in_logs_or_result(sdk_news, caplog, failure):
-    """오류 로그와 반환값에 API 키가 섞여 나오지 않는다."""
+@pytest.mark.parametrize("failure, raises_circuit", [
+    (_http(503, OVERLOADED_BODY), False),
+    (_http(400, _error_body(400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.")), True),
+    (httpx2.ConnectError("[Errno 111] Connection refused"), False),
+], ids=["503", "400_invalid_key", "connect_error"])
+def test_sdk_api_key_not_in_logs_or_result(sdk_news, caplog, failure, raises_circuit):
+    """오류 로그·예외·반환값 어디에도 API 키가 섞여 나오지 않는다."""
     server, sdk_sleep = sdk_news
     server.respond(failure)
     caplog.set_level("DEBUG")
 
-    result = news_summarizer.summarize_news(NEWS_ITEM)
+    if raises_circuit:
+        with pytest.raises(gemini_client.GeminiCircuitOpenError) as exc_info:
+            news_summarizer.summarize_news(NEWS_ITEM)
+        assert exc_info.value.reason_code == gemini_client.REASON_INVALID_API_KEY
+        assert DUMMY_API_KEY not in str(exc_info.value)
+    else:
+        result = news_summarizer.summarize_news(NEWS_ITEM)
+        assert result.startswith("요약 실패: ")
+        assert DUMMY_API_KEY not in result
 
     assert server.requests[0].headers["x-goog-api-key"] == DUMMY_API_KEY
-    assert result.startswith("요약 실패: ")
-    assert DUMMY_API_KEY not in result
     assert caplog.records
     assert DUMMY_API_KEY not in caplog.text
     for record in caplog.records:
@@ -442,16 +481,16 @@ def test_description_max_length_constant():
 
 
 def test_sdk_empty_body_504_uses_status_without_dict(sdk_news):
-    """본문 없는 504: SDK 는 message='' 와 status='Gateway Timeout' 을 만든다 -> 상태로 대체하고 dict 는 넣지 않는다."""
+    """본문 없는 504: 재시도 후 상태로 대체하고 dict 는 넣지 않는다."""
     server, sdk_sleep = sdk_news
     server.respond(lambda: httpx2.Response(504, text=""))
 
     assert news_summarizer.summarize_news(NEWS_ITEM) == "요약 실패: 504 Gateway Timeout"
-    assert len(server.requests) == 1
+    assert len(server.requests) == 4
 
 
 def test_sdk_html_502_is_single_line_and_truncated(sdk_news):
-    """수 KB 짜리 여러 줄 HTML 502: 한 줄로 합치고, 설명은 500자에서 잘라 '...' 를 붙인다."""
+    """수 KB 짜리 여러 줄 HTML 502: 재시도 후 한 줄로 합치고, 설명은 500자에서 잘라 '...' 를 붙인다."""
     html = _bad_gateway_html()
     collapsed = " ".join(html.split())
     assert len(html) > 4000 and "\n" in html
@@ -467,11 +506,11 @@ def test_sdk_html_502_is_single_line_and_truncated(sdk_news):
     assert description == collapsed[:MAX_DESCRIPTION] + "..."
     assert len(description) == MAX_DESCRIPTION + 3
     assert "{" not in result
-    assert len(server.requests) == 1
+    assert len(server.requests) == 4
 
 
 def test_sdk_multiline_quota_message_joined_without_truncation(sdk_news):
-    """여러 줄로 된 400자 안팎의 429 메시지는 자르지 않고 한 줄로 합친다."""
+    """여러 줄로 된 400자 안팎의 단기 429 메시지는 재시도 후 자르지 않고 한 줄로 합친다."""
     assert 350 <= len(QUOTA_MULTILINE_MESSAGE) <= MAX_DESCRIPTION and "\n" in QUOTA_MULTILINE_MESSAGE
     server, sdk_sleep = sdk_news
     server.respond(_http(429, {"error": {"code": 429, "message": QUOTA_MULTILINE_MESSAGE,
@@ -482,7 +521,7 @@ def test_sdk_multiline_quota_message_joined_without_truncation(sdk_news):
     assert result == "요약 실패: 429 " + " ".join(QUOTA_MULTILINE_MESSAGE.split())
     assert "\n" not in result and not result.endswith("...")
     assert "Please retry in 28.123456789s." in result
-    assert len(server.requests) == 1
+    assert len(server.requests) == 4
 
 
 @pytest.mark.parametrize("message, expected_description", [
@@ -1407,18 +1446,25 @@ def test_summarize_articles_mixed_counts_add_up(mock_models):
     assert mock_models.generate_content.call_count == counts["summarized"] + counts["failed"]
 
 
-@pytest.mark.parametrize("injected", [None, object()], ids=["client_none", "client_injected"])
+@pytest.mark.parametrize(
+    "injected",
+    [None, object(), gemini_client.GeminiClient(sdk_client=MagicMock())],
+    ids=["client_none", "raw_client_injected", "gemini_client_injected"],
+)
 def test_summarize_articles_calls_summarize_news(mocker, injected):
-    """summarize_news 를 지금과 같은 형태로 부른다: client 가 None 이면 넘기지 않고, 있으면 client= 로 넘긴다."""
+    """summarize_articles 는 실행당 단일 GeminiClient 로 정규화해 summarize_news(..., client=...) 로 넘긴다."""
     summarize = mocker.patch.object(news_summarizer, "summarize_news", return_value=BULLET_SUMMARY)
     item = _article("기사", ARTICLE_URL)
 
     results, _ = news_summarizer.summarize_articles([item], client=injected)
 
-    if injected is None:
-        summarize.assert_called_once_with(item, num_sentences=3)
-    else:
-        summarize.assert_called_once_with(item, num_sentences=3, client=injected)
+    summarize.assert_called_once()
+    args, kwargs = summarize.call_args
+    assert args == (item,)
+    assert kwargs["num_sentences"] == 3
+    assert isinstance(kwargs["client"], gemini_client.GeminiClient)
+    if isinstance(injected, gemini_client.GeminiClient):
+        assert kwargs["client"] is injected
     assert results == [_result("기사", ARTICLE_URL)]
 
 
@@ -2101,3 +2147,149 @@ def test_cli_exits_with_code_1_when_all_article_files_missing(tmp_path):
     )
     assert proc.returncode == 1
     assert "기사 JSON 파일이 하나도 없습니다" in proc.stdout or "기사 JSON 파일이 하나도 없습니다" in proc.stderr
+
+
+# --- I2-1 Stage 2: 통합 GeminiClient 연동 · 중단 시 유발 기사 1건 기록 + 재사용 보존 · 0건 덮어쓰기 보호 ---
+
+def test_summarize_articles_aborts_on_fatal_error_records_trigger_and_preserves_later_reused(caplog):
+    """치명 오류(403) 발생 시 유발 기사 1건은 실패 기록(결정 4 안 B), 이후 신규는 aborted, 기존 요약 재사용은 계속 보존한다."""
+    fake_sdk = MagicMock()
+    fake_sdk.models.generate_content.side_effect = [
+        _ok_response("* 첫 기사 요약"),
+        errors.ClientError(403, _error_body(403, "PERMISSION_DENIED", "billing disabled")),
+        _ok_response("* 호출되면 안 됨"),
+    ]
+    gclient = gemini_client.GeminiClient(sdk_client=fake_sdk)
+    items = [
+        _article("정상 기사", "u-1"),
+        _article("중단 유발 기사", "u-2"),
+        _article("후반 재사용 기사", "u-reuse"),
+        _article("후반 신규 기사", "u-skip"),
+        _article("후반 신규 중복", "u-skip"),
+        _article("후반 본문 없음", "u-empty", content=""),
+    ]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    results, counts = news_summarizer.summarize_articles(items, {"u-reuse": "* 전일 재사용"}, client=gclient)
+
+    assert fake_sdk.models.generate_content.call_count == 2  # 중단 후 추가 호출 0회
+    assert gclient.is_circuit_open is True
+    assert results == [
+        _result("정상 기사", "u-1", "* 첫 기사 요약"),
+        _result("중단 유발 기사", "u-2", "요약 실패: 403 billing disabled"),
+        _result("후반 재사용 기사", "u-reuse", "* 전일 재사용"),
+    ]
+    assert counts["read"] == 6
+    assert counts["summarized"] == 1
+    assert counts["failed"] == 1
+    assert counts["reused"] == 1
+    assert counts["aborted"] == 1
+    assert counts["duplicates"] == 1
+    assert counts["no_content"] == 1
+    assert counts["read"] == (
+        counts["summarized"] + counts["failed"] + counts["reused"]
+        + counts["aborted"] + counts["duplicates"] + counts["no_content"]
+    )
+    assert any("[요약 중단]" in msg for _, msg in _logged(caplog, logging.ERROR))
+
+
+def test_summarize_articles_consecutive_transient_limit_triggers_abort_on_fifth_failure():
+    """연속 일시 오류 5건 누적 시 5번째 유발 기사도 실패 기록하고 6번째 신규 기사부터는 호출 없이 건너뛴다."""
+    fake_sdk = MagicMock()
+    err_503 = errors.ServerError(503, _error_body(503, "UNAVAILABLE", OVERLOADED_MESSAGE))
+    fake_sdk.models.generate_content.side_effect = err_503
+    gclient = gemini_client.GeminiClient(
+        sdk_client=fake_sdk,
+        config=gemini_client.GeminiClientConfig(max_attempts=1, consecutive_transient_limit=5),
+        sleep=lambda _s: None,
+    )
+    items = [_article(f"기사 {i}", f"u-{i}") for i in range(1, 8)] + [_article("재사용", "u-reuse")]
+
+    results, counts = news_summarizer.summarize_articles(items, {"u-reuse": "* 보존"}, client=gclient)
+
+    assert fake_sdk.models.generate_content.call_count == 5
+    assert gclient.is_circuit_open is True
+    assert gclient.abort_reason_code == gemini_client.REASON_CONSECUTIVE_FAILURES
+    assert counts["failed"] == 5
+    assert counts["aborted"] == 2
+    assert counts["reused"] == 1
+    assert len(results) == 6  # 실패 5건 + 재사용 1건
+    assert results[-1] == _result("재사용", "u-reuse", "* 보존")
+
+
+def test_main_partial_save_on_abort_preserves_valid_summaries_and_reports_result(main_env, reuse_source, caplog):
+    """중단 시 유효 요약이 1건 이상이면 원자적 저장·업로드하고 SummaryRunResult.aborted=True 와 통계를 반환한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [
+        _article("정상 신규", "u-1", published_date="2026-12-31"),
+        _article("일일 한도 유발", "u-2", published_date="2026-12-31"),
+    ])
+    set_articles("etnews_it", [
+        _article("후반 재사용", "u-3", published_date="2026-12-30"),
+        _article("후반 미요약", "u-4", published_date="2026-12-30"),
+    ])
+    reuse_source.sources["20261230"] = [_entry("u-3", "* 전일 요약 보존")]
+
+    daily_429 = errors.ClientError(
+        429,
+        _error_body(
+            429,
+            "RESOURCE_EXHAUSTED",
+            "Daily quota reached",
+            [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel"}],
+                }
+            ],
+        ),
+    )
+    fake_sdk = MagicMock()
+    fake_sdk.models.generate_content.side_effect = [_ok_response("* 신규 요약"), daily_429]
+    gclient = gemini_client.GeminiClient(sdk_client=fake_sdk, sleep=lambda _s: None)
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    res = news_summarizer.main("20261231", client=gclient)
+
+    assert res.aborted is True
+    assert res.abort_reason_code == gemini_client.REASON_DAILY_QUOTA_EXHAUSTED
+    assert "일일 할당량 소진" in res.abort_reason
+    assert res.gemini_stats is not None
+    assert res.gemini_stats.circuit_open is True
+    assert res.counts["summarized"] == 1
+    assert res.counts["failed"] == 1
+    assert res.counts["reused"] == 1
+    assert res.counts["aborted"] == 1
+    assert res.failed_urls == ("u-2",)
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20261231")
+
+    saved = _saved(output_path)
+    assert saved == [
+        _result("일일 한도 유발", "u-2", "요약 실패: 429 Daily quota reached", date="2026-12-31"),
+        _result("정상 신규", "u-1", "* 신규 요약", date="2026-12-31"),
+        _result("후반 재사용", "u-3", "* 전일 요약 보존", date="2026-12-30"),
+    ]
+    assert any("[Gemini 집계]" in msg and "중단=True" in msg for _, msg in _logged(caplog))
+    assert any(msg.startswith("뉴스 요약 집계 - ") for _, msg in _logged(caplog))
+
+
+def test_main_zero_valid_summaries_on_abort_protects_existing_file_and_raises(main_env, reuse_source):
+    """중단 시 유효 요약(reused + summarized)이 0건이면 기존 summarized_news.json 을 덮어쓰지 않고 예외를 전파한다."""
+    set_articles, output_path, upload = main_env
+    existing = json.dumps([_result("기존 정상 요약", "u-keep", "* 보존")], ensure_ascii=False)
+    output_path.write_text(existing, encoding="utf-8")
+    set_articles("zdnet_semiconductor", [_article("첫 기사", "u-1"), _article("둘째 기사", "u-2")])
+
+    fake_sdk = MagicMock()
+    fake_sdk.models.generate_content.side_effect = errors.ClientError(
+        403, _error_body(403, "PERMISSION_DENIED", "billing disabled")
+    )
+    gclient = gemini_client.GeminiClient(sdk_client=fake_sdk, sleep=lambda _s: None)
+
+    with pytest.raises(gemini_client.GeminiCircuitOpenError) as exc_info:
+        news_summarizer.main("20261231", client=gclient)
+
+    assert exc_info.value.reason_code == gemini_client.REASON_PERMISSION_OR_BILLING
+    assert output_path.read_text(encoding="utf-8") == existing
+    upload.assert_not_called()
+    assert fake_sdk.models.generate_content.call_count == 1

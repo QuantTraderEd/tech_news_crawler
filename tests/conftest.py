@@ -53,6 +53,11 @@ OUTSIDE_TEST = "(수집 단계 또는 테스트 밖)"
 os.environ.pop("BATCH_WORK_DIR", None)
 os.environ.pop("MATTERMOST_WEBHOOK_URL", None)
 os.environ.pop("GEMINI_API_KEY", None)
+os.environ.pop("GEMINI_RUN_BUDGET_SEC", None)
+os.environ.pop("GEMINI_CALL_TIMEOUT_SEC", None)
+os.environ.pop("GEMINI_REQUEST_TIMEOUT_SEC", None)
+os.environ.pop("GEMINI_MAX_RETRY_DELAY_SEC", None)
+os.environ.pop("GEMINI_CONSECUTIVE_FAILURE_LIMIT", None)
 os.environ.pop("CLOUD_RUN_JOB", None)
 os.environ.pop("NEWS_BATCH_MODE", None)
 

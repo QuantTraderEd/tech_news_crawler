@@ -12,9 +12,15 @@ from dataclasses import dataclass
 
 import pytz
 from google import genai
-from google.genai import types, errors
+from google.genai import types
 
-from src.services import gemini_config, gcs_upload_json, gcs_download_json, news_crawler_common
+from src.services import (
+    gemini_client,
+    gemini_config,
+    gcs_upload_json,
+    gcs_download_json,
+    news_crawler_common,
+)
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
@@ -100,42 +106,26 @@ if hasattr(os, "register_at_fork"):
     )
 
 # 사용할 모델: Gemini 3.5 Flash Lite
-GEMINI_MODEL = 'gemini-3.5-flash-lite'
+GEMINI_MODEL = gemini_client.DEFAULT_MODEL
 
-# Gemini API 응답 대기/재시도 설정
-# 구 SDK 는 기본으로 응답을 최대 600초 기다리고 503 을 600초 한도 안에서 재시도했지만,
-# google-genai SDK 는 기본으로 응답 대기 시간 제한이 없고(무한 대기) 재시도도 하지 않으므로 직접 정한다.
-#   - 응답 대기 시간은 시도마다 따로 적용된다.
-#   - SDK 는 상태 코드와 상관없이 응답 대기 시간 초과(TimeoutException)와 연결 실패(ConnectError)도 같은 횟수
-#     안에서 재시도한다. 응답을 주고받는 중 연결이 끊긴 경우(ReadError, RemoteProtocolError 등)는 재시도하지 않는다.
-#   - 재시도 전 대기: 1초부터 1.3배씩 (최대 10초) + 0~1초 무작위 -> 3번 기다려도 최대 약 7초
-#   - 기사 한 건의 최악 소요 시간: 120초 x 4회 + 약 7초 = 약 487초 (구 SDK 의 한도 600초 이내)
-GEMINI_TIMEOUT_MS = 120_000   # 시도 한 번의 응답 대기 시간(밀리초). 0 이나 None 이면 시간 제한 없이 기다린다
-GEMINI_MAX_ATTEMPTS = 4       # 최초 호출을 포함한 최대 시도 횟수
+# Gemini API 응답 대기/재시도 기본 상수 (실제 재시도·429 대기·시간 한도·중단 보호는 gemini_client.GeminiClient 가 담당)
+# SDK 내부 tenacity 재시도는 attempts=1 로 비활성화해 GeminiClient 와의 이중 재시도를 차단한다.
+GEMINI_TIMEOUT_MS = int(gemini_client.DEFAULT_REQUEST_TIMEOUT_SEC * 1000)
+GEMINI_MAX_ATTEMPTS = gemini_client.DEFAULT_MAX_ATTEMPTS
 
 GEMINI_REQUEST_CONFIG = types.GenerateContentConfig(
     http_options=types.HttpOptions(
         timeout=GEMINI_TIMEOUT_MS,
-        retry_options=types.HttpRetryOptions(
-            attempts=GEMINI_MAX_ATTEMPTS,
-            initial_delay=1.0,
-            exp_base=1.3,
-            max_delay=10.0,
-            jitter=1.0,
-            http_status_codes=[503],  # 상태 코드는 503(서버 과부하)만 재시도 (구 SDK 와 같은 대상)
-        ),
+        retry_options=types.HttpRetryOptions(attempts=1),
     ),
     # 응답이 CONTINUATION 으로 끝나도 SDK 가 후속 요청을 보내지 않게 한다.
-    # (후속 요청마다 위 대기/재시도가 새로 적용되어 최악 소요 시간을 넘길 수 있으므로)
     automatic_continuation=False,
     # 기사마다 프롬프트가 달라 프리픽스 캐시 쓰기가 불필요하므로 요청 단위 캐시 쓰기를 끈다.
     cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
 )
 
-# 요약 실패 문구에 넣는 Gemini API 오류 설명의 최대 길이(글자 수). 이 문구는 요약 JSON 과 메일 본문에 들어간다.
-# Gemini 오류 메시지는 보통 한두 문장(100자 안팎)이고 여러 줄짜리 할당량 초과(429) 메시지도 400자 남짓이라 자르지 않고,
-# 프록시/로드밸런서가 돌려주는 HTML 오류 페이지(수 KB) 같은 긴 본문만 잘라 낸다.
-API_ERROR_DESCRIPTION_MAX_LENGTH = 500
+# 요약 실패 문구에 넣는 Gemini API 오류 설명의 최대 길이(글자 수).
+API_ERROR_DESCRIPTION_MAX_LENGTH = gemini_client.API_ERROR_DESCRIPTION_MAX_LENGTH
 
 # 요약 완료 로그에 넣는 뉴스 타이틀의 최대 길이(글자 수). 이보다 길면 앞부분만 남기고 "..." 를 붙인다.
 LOG_TITLE_MAX_LENGTH = 30
@@ -187,36 +177,33 @@ def _shorten_title_for_log(title) -> str:
 
 def _describe_empty_response(response) -> str:
     """텍스트가 없는 응답의 원인(프롬프트 차단 사유, 첫 번째 후보의 종료 사유)을 로그용 문자열로 만듭니다."""
-    prompt_feedback = getattr(response, "prompt_feedback", None)
-    candidates = getattr(response, "candidates", None) or []
-    block_reason = getattr(prompt_feedback, "block_reason", None)
-    finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
-    return f"block_reason={block_reason}, finish_reason={finish_reason}"
+    return gemini_client.describe_empty_response(response)
 
 def _describe_error(exc) -> str:
     """
     요약 실패 문구와 오류 로그에 쓸 오류 설명을 만듭니다.
-
-    str(errors.APIError) 에는 응답 본문 전체가 들어가므로, Gemini API 오류는 구 SDK 와 같은
-    "<코드> <설명>" 한 줄(예: "503 The model is overloaded.")로 만듭니다.
-      - 설명은 message, message 가 비어 있으면 status(예: 본문 없는 504 의 "Gateway Timeout"), 둘 다 없으면 코드만 씁니다.
-      - 연속된 공백·줄바꿈은 공백 하나로 줄이고, API_ERROR_DESCRIPTION_MAX_LENGTH 보다 길면 잘라서 끝에 "..." 를 붙입니다.
-        (본문이 HTML 이면 SDK 가 본문 전체를 message 로 넣는다)
-    그 밖의 오류는 str(exc) 를 그대로 씁니다.
+    gemini_client.describe_error 에 위임해 500자 한도와 한 줄 정규화 계약을 일관되게 유지합니다.
     """
-    if not isinstance(exc, errors.APIError):
-        return str(exc)
+    return gemini_client.describe_error(exc, max_length=API_ERROR_DESCRIPTION_MAX_LENGTH)
 
-    description = ""
-    for text in (exc.message, exc.status):
-        description = " ".join(str(text or "").split())
-        if description:
-            break
-
-    if len(description) > API_ERROR_DESCRIPTION_MAX_LENGTH:
-        description = description[:API_ERROR_DESCRIPTION_MAX_LENGTH].rstrip() + "..."
-
-    return f"{exc.code} {description}" if description else f"{exc.code}"
+def _resolve_gemini_client(
+    client=None,
+    *,
+    config: gemini_client.GeminiClientConfig | None = None,
+) -> gemini_client.GeminiClient:
+    """
+    호출자가 넘긴 client 를 통합 GeminiClient 로 정규화합니다.
+      - 이미 GeminiClient 인스턴스면 그대로 사용합니다.
+      - raw genai.Client 또는 테스트 대역이 전달되면 sdk_client 로 감쌉니다.
+      - None 이면 sdk_client_factory=get_gemini_client 를 넘겨, 실제 신규 요약 호출이
+        발생할 때까지 config.json / GEMINI_API_KEY 를 읽지 않습니다.
+    """
+    if isinstance(client, gemini_client.GeminiClient):
+        return client
+    active_config = config if config is not None else gemini_client.load_config_from_env(log=logger)
+    if client is not None:
+        return gemini_client.GeminiClient(sdk_client=client, config=active_config, log=logger)
+    return gemini_client.GeminiClient(sdk_client_factory=get_gemini_client, config=active_config, log=logger)
 
 def summarize_news(news_item, num_sentences=3, client=None):
     """
@@ -224,8 +211,9 @@ def summarize_news(news_item, num_sentences=3, client=None):
 
     :param dict news_item: 뉴스 아이템 딕셔너리
     :param int num_sentences: 요약 문장 수 (기본 3)
-    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
-    :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때 전파됩니다.
+    :param client: 선택적 GeminiClient 또는 raw genai.Client 주입 객체. None 이면 지연 초기화합니다.
+    :raises gemini_config.GeminiConfigError: API 키가 없거나 유효하지 않을 때 전파됩니다.
+    :raises gemini_client.GeminiCircuitOpenError: 치명 오류·장기 429·연속 장애·예산 소진으로 중단 시 전파됩니다.
     """
     title = news_item.get('title', '제목 없음')
     content = news_item.get('content', '내용 없음')
@@ -239,27 +227,20 @@ def summarize_news(news_item, num_sentences=3, client=None):
     뉴스 내용: {content}
     """
 
-    # 설정 오류(GeminiConfigError)는 기사별 "요약 실패" 문자열로 삼키지 않고 그대로 올려
-    # 깨진 요약 JSON 이 GCS 에 업로드되지 않게 한다.
-    active_client = client if client is not None else get_gemini_client()
+    # 설정 오류(GeminiConfigError)와 치명 중단(GeminiCircuitOpenError)은 삼키지 않고 전파한다.
+    active_client = _resolve_gemini_client(client)
 
     try:
-        response = active_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=GEMINI_REQUEST_CONFIG,
-        )
-        # 응답에서 요약 텍스트 추출. 첫 번째 후보의 텍스트 파트를 이어 붙인 값입니다.
-        text = response.text
-        if text is None:
-            # 안전 필터 차단 등으로 응답에 텍스트가 없음 (구 SDK 는 이때 response.text 에서 ValueError 를 냈다)
-            raise ValueError(f"Gemini API 응답에 텍스트가 없습니다 ({_describe_empty_response(response)})")
-        summary = text.strip()
-        return summary
+        return active_client.generate_text(prompt)
+    except (gemini_config.GeminiConfigError, gemini_client.GeminiCircuitOpenError):
+        raise
+    except gemini_client.GeminiCallError as e:
+        logger.error(f"뉴스 ID {news_item.get('id', 'N/A')} 요약 중 오류 발생: {e.description}")
+        return f"{SUMMARY_FAILURE_PREFIX} {e.description}"
     except Exception as e:
         error_text = _describe_error(e)
         logger.error(f"뉴스 ID {news_item.get('id', 'N/A')} 요약 중 오류 발생: {error_text}")
-        return f"요약 실패: {error_text}"
+        return f"{SUMMARY_FAILURE_PREFIX} {error_text}"
 
 def has_usable_content(content) -> bool:
     """
@@ -368,15 +349,17 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
     기사 목록을 순서대로 처리해 요약 결과 목록(정렬 전)과 집계를 돌려줍니다. 파일과 GCS 는 다루지 않습니다.
 
     기사마다 아래 순서로 판단하고 처음 맞는 규칙 하나만 적용합니다. (괄호 안은 집계 키)
-      1. 이번 결과에 이미 넣은 URL 이면 건너뜁니다 (duplicates)
-      2. reuse_summaries 에 있는 URL 이면 그 요약을 씁니다. 본문이 비어 있어도 씁니다 (reused)
+      1. 이번 결과에 이미 넣었거나 중단으로 건너뛴 URL 이면 건너뜁니다 (duplicates)
+      2. reuse_summaries 에 있는 URL 이면 그 요약을 씁니다. 본문이 비어 있거나 중단 상태여도 씁니다 (reused)
       3. 본문이 없으면 결과에 넣지 않고 건너뜁니다. 같은 URL 이 뒤에 본문과 함께 나오면 그 항목을 요약합니다 (no_content)
-      4. 그 밖에는 summarize_news() 로 요약합니다. 실패 문구도 결과에 넣습니다 (summarized 또는 failed)
+      4. Circuit Breaker 가 이미 열려 있으면 Gemini 를 부르지 않고 건너뜁니다 (aborted)
+      5. 그 밖에는 summarize_news() 로 요약합니다. 치명 중단 시 유발 기사 1건만 실패 문구로 기록하고
+         이후 신규 기사는 건너뛰며, 남은 기존 요약 재사용은 계속 수행합니다 (summarized 또는 failed)
     URL 이 없는 기사에는 1, 2 를 적용하지 않습니다.
 
     :param list news_items: 뉴스 아이템 딕셔너리 목록
     :param dict reuse_summaries: 재사용할 요약 {url: summary}
-    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 요약 시점에 지연 초기화합니다.
+    :param client: 선택적 GeminiClient 또는 raw genai.Client 주입 객체. None 이면 지연 초기화합니다.
     :return: (결과 항목 목록, 집계 Counter). 집계의 read 는 처리한 기사 수로, 나머지 키의 합과 같습니다.
     """
     if reuse_summaries is None:
@@ -384,6 +367,11 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
     results = []
     counts = Counter()
     added_urls = set()
+    aborted_urls = set()
+
+    # 실행당 단일 GeminiClient 인스턴스를 공유해 시간 한도·연속 실패·중단 상태를 일관되게 추적한다.
+    active_client = _resolve_gemini_client(client)
+    circuit_aborted = active_client.is_circuit_open
 
     for news_item in news_items:
         counts['read'] += 1
@@ -394,7 +382,7 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
         log_label = f"{_shorten_title_for_log(news_title)} ({news_url})"
         logger.debug(f"--- 뉴스 타이틀: {news_title} ---")
 
-        if has_url and news_url in added_urls:
+        if has_url and (news_url in added_urls or news_url in aborted_urls):
             counts['duplicates'] += 1
             logger.debug(f"{log_label} 이미 처리한 URL 이라 건너뜁니다.")
             continue
@@ -407,18 +395,32 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
             counts['no_content'] += 1
             logger.warning(f"{log_label} 본문이 없어 요약을 건너뜁니다.")
             continue
+        elif circuit_aborted or active_client.is_circuit_open:
+            circuit_aborted = True
+            counts['aborted'] += 1
+            if has_url:
+                aborted_urls.add(news_url)
+            logger.debug(f"{log_label} 요약 중단 상태이므로 Gemini 호출을 건너뜁니다.")
+            continue
         else:
-            if client is not None:
-                summary = summarize_news(news_item, num_sentences=3, client=client)
-            else:
-                summary = summarize_news(news_item, num_sentences=3)
-            logger.debug(f"요약:\n{summary}\n")
-            # 요약에 실패하면 summarize_news() 안에서 이미 오류 로그를 남기므로 성공했을 때만 요약 완료 로그를 남긴다.
-            if str(summary).startswith(SUMMARY_FAILURE_PREFIX):
+            try:
+                summary = summarize_news(news_item, num_sentences=3, client=active_client)
+            except gemini_client.GeminiCircuitOpenError as exc:
+                circuit_aborted = True
+                summary = f"{SUMMARY_FAILURE_PREFIX} {exc.description}"
                 counts['failed'] += 1
+                logger.error(
+                    f"[요약 중단] Gemini 호출을 중단합니다 (사유={exc.reason_code}): {exc.reason} — "
+                    f"유발 기사 1건({log_label})은 실패로 기록하고 남은 기사는 기존 요약 재사용만 적용합니다."
+                )
             else:
-                counts['summarized'] += 1
-                logger.info(f"{log_label} 요약 되었습니다.")
+                logger.debug(f"요약:\n{summary}\n")
+                # 요약에 실패하면 summarize_news() 안에서 이미 오류 로그를 남기므로 성공했을 때만 요약 완료 로그를 남긴다.
+                if str(summary).startswith(SUMMARY_FAILURE_PREFIX):
+                    counts['failed'] += 1
+                else:
+                    counts['summarized'] += 1
+                    logger.info(f"{log_label} 요약 되었습니다.")
 
         if has_url:
             added_urls.add(news_url)
@@ -439,6 +441,10 @@ class SummaryRunResult:
     output_path: str
     missing_sources: tuple[str, ...] = ()
     failed_urls: tuple[str, ...] = ()
+    aborted: bool = False
+    abort_reason_code: str = ""
+    abort_reason: str = ""
+    gemini_stats: gemini_client.GeminiClientStats | None = None
 
 
 def main(
@@ -453,15 +459,15 @@ def main(
     GCS 의 당일·전일 summarized_news.json 에 같은 URL 의 요약이 있으면 Gemini 를 부르지 않고 그 요약을 다시 씁니다.
 
     일부 섹션의 기사 파일이 없더라도 WARNING 로그만 남기고 나머지 섹션을 끝까지 요약합니다.
-    단, 대상 섹션 파일이 하나도 없으면 기존 정상 summarized_news.json 을 빈 배열로 덮어쓰지 않도록 RuntimeError 를 올립니다.
-    예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파합니다.
+    단, 대상 섹션 파일이 하나도 없거나 Circuit Breaker 중단 시 유효 요약이 0건이면 기존 정상 summarized_news.json 을
+    덮어쓰지 않도록 예외를 올립니다. 예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파합니다.
 
     :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
-    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 기사 요약 시점에 지연 초기화합니다.
+    :param client: 선택적 GeminiClient 또는 raw genai.Client 주입 객체. None 이면 지연 초기화합니다.
     :param str | None data_dir: 기사 JSON 입력 및 summarized_news.json 출력 디렉토리 (None 이면 {pjt_home_path}/data)
     :param list[str] | tuple[str, ...] | None sources: 요약 대상 섹션 목록 (None 이면 NEWS_SOURCE_LIST 10개 전체)
     :param bool upload_gcs: True 면 summarized_news.json 을 GCS 에 업로드하고 반환 코드를 검증합니다.
-    :return: SummaryRunResult 요약 집계·출력 경로·누락 섹션·요약 실패 URL 결과 객체
+    :return: SummaryRunResult 요약 집계·출력 경로·누락 섹션·요약 실패 URL·중단 상태 결과 객체
     """
     work_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
     target_sources = list(NEWS_SOURCE_LIST) if sources is None else list(sources)
@@ -500,7 +506,21 @@ def main(
 
     reuse_summaries = load_reuse_summaries(base_ymd)
 
-    summarized_results, counts = summarize_articles(news_items, reuse_summaries, client)
+    active_client = _resolve_gemini_client(client)
+    summarized_results, counts = summarize_articles(news_items, reuse_summaries, active_client)
+    stats = active_client.stats()
+
+    valid_summary_count = counts['reused'] + counts['summarized']
+    if stats.circuit_open and valid_summary_count == 0:
+        logger.error(
+            f"[요약 중단] 유효 요약이 0건(재사용 0건, 신규 성공 0건, 실패 {counts['failed']}건, "
+            f"미요약 {counts['aborted']}건)이므로 기존 summarized_news.json 보호를 위해 "
+            f"저장·업로드를 건너뜁니다 (사유={stats.abort_reason_code}: {stats.abort_reason})."
+        )
+        raise gemini_client.GeminiCircuitOpenError(
+            stats.abort_reason_code,
+            stats.abort_reason,
+        )
 
     # 요약 결과를 'date'를 1차 기준으로, 'url'을 2차 기준으로 정렬
     sorted_results = sorted(summarized_results, key=lambda x: (x['date'], x['url']), reverse=True)
@@ -526,6 +546,18 @@ def main(
                 f"요약 실패: {counts['failed']}건, 본문 없어 건너뜀: {counts['no_content']}건, "
                 f"Gemini 호출: {counts['summarized'] + counts['failed']}회")
 
+    if stats.circuit_open or stats.retries > 0:
+        abort_detail = (
+            f"(사유={stats.abort_reason_code}, 미요약={counts['aborted']}건)"
+            if stats.circuit_open
+            else ""
+        )
+        logger.info(
+            f"[Gemini 집계] 시도={stats.attempts}회, 재시도={stats.retries}회"
+            f"(429={stats.rate_limit_retries}회), 누적대기={stats.total_wait_sec:.1f}초, "
+            f"중단={stats.circuit_open}{abort_detail}"
+        )
+
     failed_urls = tuple(
         item["url"]
         for item in sorted_results
@@ -536,6 +568,10 @@ def main(
         output_path=output_json_path,
         missing_sources=tuple(missing_sources),
         failed_urls=failed_urls,
+        aborted=stats.circuit_open,
+        abort_reason_code=stats.abort_reason_code,
+        abort_reason=stats.abort_reason,
+        gemini_stats=stats,
     )
 
 
@@ -573,7 +609,13 @@ if __name__ == "__main__":
         parser.error(f"잘못된 날짜 형식입니다: {args.base_ymd}. yyyymmdd 형식으로 입력해주세요.")
 
     try:
-        main(base_ymd=args.base_ymd, data_dir=args.data_dir, upload_gcs=not args.no_upload_gcs)
+        res = main(base_ymd=args.base_ymd, data_dir=args.data_dir, upload_gcs=not args.no_upload_gcs)
+        if res.aborted:
+            logger.error(
+                f"뉴스 요약이 조기 중단되어 비정상 종료합니다 "
+                f"(사유={res.abort_reason_code}): {res.abort_reason}"
+            )
+            sys.exit(1)
     except Exception:
         logger.error(traceback.format_exc())
         sys.exit(1)

@@ -121,6 +121,10 @@ class NewsBatchRun:
     summary_failed: int = 0
     summary_no_content: int = 0
     summary_failed_urls: tuple[str, ...] = ()
+    summary_aborted: bool = False
+    summary_aborted_count: int = 0
+    summary_abort_reason_code: str = ""
+    summary_abort_reason: str = ""
     error: str = ""
 
 
@@ -216,12 +220,25 @@ def describe_run(
     raw_failures = list(getattr(result, "failures", []) or []) if result is not None else []
     raw_succeeded = list(getattr(result, "succeeded_items", []) or []) if result is not None else []
 
-    if exit_code == 0:
+    summary_aborted = bool(getattr(summary_result, "aborted", False)) if summary_result is not None else False
+    summary_abort_reason_code = (
+        _clean(getattr(summary_result, "abort_reason_code", ""), 60, webhook_url)
+        if summary_result is not None
+        else ""
+    )
+    summary_abort_reason = (
+        _clean(getattr(summary_result, "abort_reason", ""), MAX_REASON_CHARS, webhook_url)
+        if summary_result is not None
+        else ""
+    )
+
+    if exit_code == 0 and not summary_aborted:
         outcome = OUTCOME_OK
     elif (
         result is not None
         and raw_failures
         and not summary_error
+        and not summary_aborted
         and (summary_result is not None or len(raw_succeeded) > 0)
     ):
         outcome = OUTCOME_PARTIAL
@@ -242,10 +259,11 @@ def describe_run(
     s_reused = int(counts.get("reused", 0)) if counts is not None else 0
     s_failed = int(counts.get("failed", 0)) if counts is not None else 0
     s_no_content = int(counts.get("no_content", 0)) if counts is not None else 0
+    s_aborted = int(counts.get("aborted", 0)) if counts is not None else 0
     raw_failed_urls = tuple(getattr(summary_result, "failed_urls", ()) or ()) if summary_result is not None else ()
     failed_urls = tuple(_clean_article_url(u, webhook_url) for u in raw_failed_urls)
 
-    reason_source = summary_error or top_error
+    reason_source = summary_error or top_error or summary_abort_reason
     if not reason_source and raw_failures:
         reason_source = f"실패 섹션 {len(raw_failures)}건"
 
@@ -266,6 +284,10 @@ def describe_run(
         summary_failed=s_failed,
         summary_no_content=s_no_content,
         summary_failed_urls=failed_urls,
+        summary_aborted=summary_aborted,
+        summary_aborted_count=s_aborted,
+        summary_abort_reason_code=summary_abort_reason_code,
+        summary_abort_reason=summary_abort_reason,
         error=_clean(reason_source, MAX_REASON_CHARS, webhook_url),
     )
 
@@ -329,9 +351,31 @@ def _summary_line(run: NewsBatchRun) -> str:
 
 
 def _failed_text(run: NewsBatchRun) -> str:
-    lines = [f"#### [실패] 테크 뉴스 배치 실패 ({_kst(run.started_at)})"]
-    lines.append(f"- 사유: {_code(run.error or '알 수 없는 오류')}")
-    if run.total_sections:
+    if run.summary_aborted:
+        lines = [f"#### [실패] 테크 뉴스 요약 조기 중단 ({_kst(run.started_at)})"]
+        reason_code = run.summary_abort_reason_code or "unknown"
+        reason_text = run.summary_abort_reason or run.error or "알 수 없는 오류"
+        lines.append(f"- 중단 사유: {_code(reason_code)} — {_code(reason_text)}")
+        lines.append(
+            f"- 요약 보존: 재사용 {run.summary_reused}건, 신규 {run.summary_summarized}건 저장·업로드 완료 "
+            f"(중단 미요약 {run.summary_aborted_count}건, 단건 실패 {run.summary_failed}건)"
+        )
+        if run.summary_failed_urls:
+            listed = ", ".join(_code(url) for url in run.summary_failed_urls[:MAX_LISTED_URLS])
+            more = (
+                f" 외 {len(run.summary_failed_urls) - MAX_LISTED_URLS}건"
+                if len(run.summary_failed_urls) > MAX_LISTED_URLS
+                else ""
+            )
+            lines.append(f"- 실패 기사 URL: {listed}{more}")
+        lines.append(
+            "- 조치 안내: 원인 해소 후 `--only-summary` 재실행 시 저장분을 재사용하고 미요약분만 재처리합니다."
+        )
+    else:
+        lines = [f"#### [실패] 테크 뉴스 배치 실패 ({_kst(run.started_at)})"]
+        lines.append(f"- 사유: {_code(run.error or '알 수 없는 오류')}")
+
+    if run.total_sections and (not run.summary_aborted or run.failed_sections):
         lines.append(
             f"- 수집: 대상 {run.total_sections}개 섹션 중 성공 {run.succeeded_sections}개 "
             f"(기사 {run.total_articles}건), 실패 {len(run.failed_sections)}개"
@@ -446,6 +490,9 @@ def _valid_last_run(state: dict) -> dict | None:
     return last
 
 
+_CIRCUIT_ERROR_REASON_RE = re.compile(r"GeminiCircuitOpenError:\s*\[([A-Za-z0-9_.-]+)\]")
+
+
 def _error_signature_key(error: str) -> str:
     """동일 원인의 연속 실패를 안정적으로 묶기 위한 서명 키를 추출합니다."""
     if "실행 인자 오류" in error:
@@ -458,6 +505,9 @@ def _error_signature_key(error: str) -> str:
         return "all_local_articles_missing"
     if "실행 잠금을 얻지 못했습니다" in error:
         return "lock_error"
+    circuit_match = _CIRCUIT_ERROR_REASON_RE.search(error)
+    if circuit_match:
+        return f"summary_abort:{circuit_match.group(1)}"
     head = error.split(":", 1)[0].strip()
     return head[:80] if head else "unknown"
 
@@ -480,7 +530,10 @@ def record_run(
     failed_keys = [item.section_key for item in run.failed_sections]
 
     if run.outcome == OUTCOME_FAILED:
-        signature = f"{OUTCOME_FAILED}|{_error_signature_key(run.error)}"
+        if run.summary_aborted and run.summary_abort_reason_code:
+            signature = f"{OUTCOME_FAILED}|summary_abort:{run.summary_abort_reason_code}"
+        else:
+            signature = f"{OUTCOME_FAILED}|{_error_signature_key(run.error)}"
     elif run.outcome == OUTCOME_PARTIAL:
         signature = f"{OUTCOME_PARTIAL}|{','.join(sorted(failed_keys))}"
     else:
@@ -516,7 +569,9 @@ def record_run(
         if not same_failure:
             texts.append((OUTCOME_FAILED, _failed_text(run)))
 
-    if run.summary_failed > 0:
+    # 요약 조기 중단 시에는 [실패] 요약 조기 중단 알림에 실패 건수·URL 이 이미 포함되므로
+    # 별도 summary_warn 을 중복 발행하지 않는다 (결정 1 중복 억제 일관성 유지).
+    if run.summary_failed > 0 and not run.summary_aborted:
         texts.append(("summary_warn", _summary_warn_text(run)))
 
     id_prefix = f"{run.started_at.astimezone(dt.timezone.utc):%Y%m%dT%H%M%SZ}-{run.run_id[:24]}"
