@@ -697,9 +697,9 @@ class GeminiClient:
         sdk_client=None,
         sdk_client_factory=None,
         config: GeminiClientConfig | None = None,
-        clock=time.monotonic,
-        sleep=time.sleep,
-        rand=random.uniform,
+        clock=None,
+        sleep=None,
+        rand=None,
         now_utc=None,
         log: logging.Logger | None = None,
     ):
@@ -707,9 +707,10 @@ class GeminiClient:
         self._config_path = config_path
         self._sdk_client = sdk_client
         self._sdk_client_factory = sdk_client_factory
-        self._clock = clock
-        self._sleep = sleep
-        self._rand = rand
+        # 기본값은 호출 시점에 모듈 속성을 조회해 테스트의 monkeypatch(time.sleep 등)와 호환되게 한다.
+        self._clock = clock if clock is not None else (lambda: time.monotonic())
+        self._sleep = sleep if sleep is not None else (lambda seconds: time.sleep(seconds))
+        self._rand = rand if rand is not None else (lambda a, b: random.uniform(a, b))
         self._now_utc = now_utc
         self._log = log if log is not None else logger
 
