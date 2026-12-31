@@ -14,9 +14,11 @@
    - ETNews(3): `전자`, `SW`, `IT` (달력 2일)
    - 섹션별 부분 실패를 격리해 1개 섹션이 실패해도 나머지 섹션 수집·업로드·요약을 끝까지 수행한 뒤 종료 코드 `1` 로 알립니다.
 4. **Gemini 증분 요약 (`summarized_news.json`)**:
-   - GCS 당일·전일 `summarized_news.json` 에서 같은 URL의 유효 요약을 재사용하고, 신규 기사만 Gemini API를 호출합니다.
+   - GCS 당일·전일 `summarized_news.json` 에서 같은 URL의 유효 요약을 재사용하고, 신규 기사만 통합 `GeminiClient` 로 호출합니다.
+   - `429 RetryInfo`·`Retry-After` 기반 대기 재시도, `5xx`·전송 오류 지수 백오프, 호출당(180초)·실행당(900초) 시간 한도 및 동적 타임아웃, 치명 오류(`401`/`403`/`404`/API 키 오류/일일·장기 `429`/연속 5건 일시 장애) 시 즉시 중단(Circuit Breaker)을 적용합니다.
+   - 중단 시에도 남은 섹션의 기존 재사용 요약은 계속 보존하고, 유효 요약이 1건 이상이면 원자적으로 저장·업로드한 뒤 종료 코드 `1` 과 Mattermost 요약 중단 알림을 보냅니다.
    - `(date, url)` 내림차순으로 정렬하고 4개 키(`title`, `date`, `url`, `summary`) 스키마를 유지해 원자적으로 저장·업로드합니다.
-   - 대상 섹션이 모두 실패하거나 기사 파일이 전량 누락되면 기존 `summarized_news.json` 을 덮어쓰지 않고 실패 처리합니다.
+   - 대상 섹션이 모두 실패하거나 기사 파일이 전량 누락되거나 중단 시 유효 요약이 0건이면 기존 `summarized_news.json` 을 덮어쓰지 않고 실패 처리합니다.
 5. **Mattermost 운영 알림 (배치 모드)**: `MATTERMOST_WEBHOOK_URL` 이 설정되어 있으면 실패·부분 실패·요약 실패 경고·비정상 종료·복구·초기 활성화 알림을 전송합니다. VM 미가동 시간의 미전송 알림은 `batch_state/tech_news_crawler.json` 에 최대 50건·7일간 보관했다가 다음 실행에서 재전송합니다.
 
 ## 하류(`tech_news_search`) 데이터 계약
@@ -44,6 +46,7 @@ python3.14 -m venv .venv
 | --- | --- | --- | --- |
 | Gemini API 키 | `GEMINI_API_KEY` | 프로젝트 루트 `config.json` 의 `"GEMINI_API_KEY"` | 최초 Gemini 호출 시 지연 로드 |
 | Mattermost 웹훅 | `MATTERMOST_WEBHOOK_URL` | 없음 (미설정 시 무동작) | 배치 모드 전용 |
+| Gemini 실행 예산/타임아웃 (선택) | `GEMINI_RUN_BUDGET_SEC` (`900`, `0`=무제한), `GEMINI_CALL_TIMEOUT_SEC` (`180`), `GEMINI_REQUEST_TIMEOUT_SEC` (`120`), `GEMINI_MAX_RETRY_DELAY_SEC` (`65`), `GEMINI_CONSECUTIVE_FAILURE_LIMIT` (`5`) | 기본값 자동 적용 | 긴급 운영 튜닝용 선택 변수 |
 
 `config.json` 과 `.env` 는 저장소·컨테이너 이미지·로그에 절대 포함하지 않습니다.
 
@@ -143,7 +146,8 @@ tech_news_crawler/
 │   ├── news_crawler_zdnet.py        # ZDNet Korea 4개 섹션 크롤러
 │   ├── news_crawler_thelec.py       # 디일렉 3개 섹션 크롤러
 │   ├── news_crawler_etnews.py       # ETNews 3개 섹션 크롤러
-│   ├── news_summarizer.py           # 10개 섹션 Gemini 증분 요약기
+│   ├── news_summarizer.py           # 10개 섹션 Gemini 증분 요약기 (재사용 보존·중단 보호)
+│   ├── gemini_client.py             # 통합 GeminiClient (429 RetryInfo·시간 한도·Circuit Breaker)
 │   ├── gemini_config.py             # GEMINI_API_KEY 환경 변수 우선 + config.json 폴백 로더
 │   ├── gcs_upload_json.py           # GCS 업로드 및 generation 조건부 쓰기
 │   ├── gcs_download_json.py         # GCS 다운로드·generation 읽기·기사 일괄 다운로드
