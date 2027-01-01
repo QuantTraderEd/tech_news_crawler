@@ -238,12 +238,16 @@ def test_list_with_only_old_items_does_not_warn(mock_get, ranged_crawler, crawle
     (dt.datetime(2026, 12, 25), "어제", None),
     (dt.datetime(2026, 12, 25), "", None),
     (dt.datetime(2026, 12, 25), "13-40 10:00", None),
-    (dt.datetime(2026, 12, 25), "2026-12-24 12:50", None),
+    (dt.datetime(2026, 12, 25), "2026-12-24 12:50", dt.datetime(2026, 12, 24, 12, 50)),
+    (dt.datetime(2027, 1, 1), "2026-12-31", dt.datetime(2026, 12, 31, 0, 0)),
+    (dt.datetime(2027, 1, 1), "2026-12-30", dt.datetime(2026, 12, 30, 0, 0)),
+    (dt.datetime(2027, 1, 1), "2026-13-40", None),
     (dt.datetime(2028, 1, 2), "02-29 10:00", None),
 ], ids=["same_year", "surrounding_spaces", "last_year", "new_year", "year_end_run", "end_plus_one_day",
-        "after_end_plus_one_day", "word", "empty", "invalid_date", "with_year", "leap_day_not_in_last_year"])
+        "after_end_plus_one_day", "word", "empty", "invalid_date", "with_year_time",
+        "date_only_dec31", "date_only_dec30", "invalid_date_only", "leap_day_not_in_last_year"])
 def test_resolve_list_datetime(crawler, end_date, text, expected):
-    """연도 없는 날짜에 수집 기간 끝을 기준으로 연도를 붙이고 UTC datetime 으로 돌려준다. 읽지 못하면 None 이다."""
+    """목록 날짜(MM-DD HH:MM, YYYY-MM-DD HH:MM, YYYY-MM-DD)를 KST 로 해석해 UTC datetime 으로 돌려준다. 읽지 못하면 None 이다."""
     crawler.end_date = KST.localize(end_date)
     resolved = crawler._resolve_list_datetime(text)
     if expected is None:
@@ -713,6 +717,98 @@ def test_main_resolves_year_across_new_year(mock_get, capture_saved, base_ymd, i
     saved = capture_saved.call_args.args[1]
     assert {int(a['url'].removeprefix(ARTICLE_URL)): a['published_date'] for a in saved} == expected
     assert len(saved) == len(expected)
+
+
+def test_main_new_year_mixed_date_formats_and_date_only_boundary(mock_get, capture_saved, crawler_log):
+    """
+    연초(2027-01-01) 목록에서 올해(MM-DD HH:MM)와 작년(YYYY-MM-DD) 표기가 섞여 나와도 모두 파싱하고,
+    날짜만 있는 경계일(2026-12-30)은 상세 페이지 게시 시각(published_at)으로 UTC 수집 기간 포함 여부를 정확히 확정한다.
+    """
+    list_html = list_page(
+        list_item(1, "01-01 15:44", title="신정 반도체 기사 하나"),
+        list_item(2, "2026-12-31", title="작년 마지막 날 기사"),
+        list_item(3, "2026-12-30", title="경계일 UTC 포함 기사"),
+        list_item(4, "2026-12-30", title="경계일 UTC 제외 기사"),
+        list_item(5, "2026-12-29", title="기간 밖 작년 기사"),
+    )
+    detail_times = {
+        "1": "2027-01-01T15:44:00+09:00",  # UTC 2027-01-01T06:44Z (포함)
+        "2": "2026-12-31T14:20:00+09:00",  # UTC 2026-12-31T05:20Z (포함)
+        "3": "2026-12-30T10:30:00+09:00",  # UTC 2026-12-30T01:30Z (포함)
+        "4": "2026-12-30T07:00:00+09:00",  # UTC 2026-12-29T22:00Z (제외)
+    }
+
+    def article_html(idx):
+        return (
+            f'<html><head><meta property="article:published_time" content="{detail_times[idx]}"></head>'
+            f'<body><article id="article-view-content-div"><p>본문 {idx}</p></article></body></html>'
+        )
+
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            return make_response(list_html if "page=1" in url else list_page(list_item(6, "2026-12-22")))
+        idx = url.rsplit("idxno=", 1)[1]
+        return make_response(article_html(idx))
+
+    mock_get.side_effect = fake_get
+
+    thelec_main(target_section="반도체", base_ymd="20270101")
+
+    saved = capture_saved.call_args.args[1]
+    assert {int(a['url'].removeprefix(ARTICLE_URL)): a['published_date'] for a in saved} == {
+        1: "2027-01-01",
+        2: "2026-12-31",
+        3: "2026-12-30",
+    }
+    assert all("목록에서 기사 항목을 찾지 못했습니다" not in m for m in messages(crawler_log, "WARNING"))
+
+
+def test_main_date_only_page_without_current_year_articles_does_not_warn(mock_get, capture_saved, crawler_log):
+    """배터리/방산에너지처럼 1쪽에 작년(YYYY-MM-DD) 기사만 있어도 정상 수집되고 오탐 WARNING 이 나지 않는다."""
+    page1 = list_page(
+        list_item(11, "2026-12-31", title="배터리 작년 말 기사"),
+        list_item(12, "2026-12-29", title="배터리 기간 밖 기사"),
+        title="배터리 < 기사목록 - 디일렉(THE ELEC)",
+    )
+    page2 = list_page(
+        list_item(13, "2026-12-22", title="배터리 이전 기사"),
+        title="배터리 < 기사목록 - 디일렉(THE ELEC)",
+    )
+    detail_html = (
+        '<html><head><meta property="article:published_time" content="2026-12-31T16:00:00+09:00"></head>'
+        '<body><article id="article-view-content-div"><p>배터리 본문</p></article></body></html>'
+    )
+
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            return make_response(page1 if "page=1" in url else page2)
+        return make_response(detail_html)
+
+    mock_get.side_effect = fake_get
+
+    result = thelec_main(target_section="배터리", base_ymd="20270101")
+
+    saved = capture_saved.call_args.args[1]
+    assert result.article_count == 1
+    assert saved[0]["published_date"] == "2026-12-31"
+    assert saved[0]["published_at"] == "2026-12-31T07:00:00+00:00"
+    assert messages(crawler_log, "WARNING") == []
+
+
+def test_main_date_only_fallback_keeps_list_date_when_detail_has_no_timestamp(mock_get, capture_saved):
+    """날짜만 있는 기사의 상세 페이지에 시각 메타가 없어도 목록 날짜(YYYY-MM-DD)와 published_at=None 으로 보존된다."""
+    page1 = list_page(list_item(21, "2026-12-31", title="시각 메타 없는 작년 기사"))
+    page2 = list_page(list_item(22, "2026-12-22", title="이전 기사"))
+    mock_get.side_effect = lambda url, **kwargs: make_response(
+        (page1 if "page=1" in url else page2) if "articleList" in url else DESKTOP_ARTICLE_HTML
+    )
+
+    thelec_main(target_section="반도체", base_ymd="20270101")
+
+    saved = capture_saved.call_args.args[1]
+    assert len(saved) == 1
+    assert saved[0]["published_date"] == "2026-12-31"
+    assert saved[0]["published_at"] is None
 
 
 # --- 쪽 넘김의 끝 ---
