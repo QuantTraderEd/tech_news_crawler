@@ -39,8 +39,8 @@ def _collect_result(spec: runner.SectionSpec, work_dir: str, article_count: int 
             "title": f"{spec.key} 기사 {i}",
             "url": f"https://example.com/{spec.key}/{i}",
             "published_date": "2026-12-30",
-            "published_at": f"2026-12-30T09:0{i}:00+09:00",
-            "modified_at": f"2026-12-30T10:0{i}:00+09:00" if i == 0 else None,
+            "published_at": f"2026-12-30T00:0{i}:00+00:00",
+            "modified_at": f"2026-12-30T01:0{i}:00+00:00" if i == 0 else None,
             "content": "" if i < empty_count else f"본문 {i}",
         }
         for i in range(article_count)
@@ -807,7 +807,7 @@ def test_end_to_end_local_pipeline_with_real_summarizer_and_atomic_files(tmp_pat
     saved = json.loads((tmp_path / "summarized_news.json").read_text(encoding="utf-8"))
     assert len(saved) == 3
     assert all(set(item) == {"title", "date", "published_at", "modified_at", "url", "summary"} for item in saved)
-    assert all(item["published_at"].startswith("2026-12-30T09:0") for item in saved)
+    assert all(item["published_at"].startswith("2026-12-30T00:0") and item["published_at"].endswith("+00:00") for item in saved)
     assert sum(1 for item in saved if item["modified_at"] is not None) == 2
     assert all(item["summary"] == "* 핵심 요약 문장" for item in saved)
     sort_keys = [(item["date"], item["url"]) for item in saved]

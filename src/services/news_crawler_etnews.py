@@ -153,11 +153,12 @@ class NewsCrawlerEtnews:
                 page_urls.add(article_url)
                 if is_photo:
                     continue
+                published_at = news_crawler_common.format_utc_iso(published_datetime)
                 page_articles.append({
                     'title': title,
                     'url': article_url,
-                    "published_date": published_datetime.strftime('%Y-%m-%d'),
-                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "published_date": news_crawler_common.format_utc_date(published_datetime),
+                    "published_at": published_at,
                     "modified_at": None,
                     "content": ""  # 내용은 fetch_article_detail에서 채움
                 })
@@ -349,6 +350,7 @@ def main(
             article['content'] = detail.content
             if detail.published_at:
                 article['published_at'] = detail.published_at
+                article['published_date'] = detail.published_at[:10]
             else:
                 article.setdefault('published_at', None)
             article['modified_at'] = detail.modified_at

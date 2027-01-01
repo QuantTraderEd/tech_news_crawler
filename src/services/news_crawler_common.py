@@ -63,8 +63,9 @@ CLOUD_RUN_ENVS = ("K_SERVICE", "CLOUD_RUN_JOB")
 BLOCK_TAGS = {'p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
               'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre', 'br', 'hr'}
 
-# 기사 작성·수정 시각 정규화 기준 (KST +09:00 고정 오프셋; pytz LMT +08:28 함정 방지)
+# 기사 작성·수정 시각 정규화 기준 (naive 원천 시각은 국내 언론사 KST +09:00 으로 해석 후 UTC +00:00 으로 변환)
 KST_OFFSET = dt.timezone(dt.timedelta(hours=9))
+UTC_OFFSET = dt.timezone.utc
 MIN_VALID_YEAR = 1990
 
 # JSON-LD 에서 기사 노드로 우선 선택할 @type (소문자 비교)
@@ -278,7 +279,7 @@ def strip_reporter_suffix(text: str) -> str:
 
 @dataclass(frozen=True)
 class ArticleTimestamps:
-    """기사 상세·목록 페이지에서 추출한 정규화 KST ISO-8601 시각 쌍."""
+    """기사 상세·목록 페이지에서 추출한 정규화 UTC ISO-8601 시각 쌍."""
 
     published_at: str | None = None
     modified_at: str | None = None
@@ -293,11 +294,11 @@ class ArticleDetail:
     modified_at: str | None = None
 
 
-def format_kst_iso(value: dt.datetime | None) -> str | None:
+def format_utc_iso(value: dt.datetime | None) -> str | None:
     """
-    datetime 객체를 ISO-8601 KST 초 단위 문자열('YYYY-MM-DDTHH:MM:SS+09:00')로 변환합니다.
+    datetime 객체를 ISO-8601 UTC 초 단위 문자열('YYYY-MM-DDTHH:MM:SS+00:00')로 변환합니다.
     None 이거나 연도가 MIN_VALID_YEAR(1990) 미만(예: 파싱 실패 기준값 1970-01-01)이면 None 을 돌려줍니다.
-    naive datetime 은 KST(+09:00)로 간주하고, aware datetime 은 KST 로 변환합니다.
+    naive datetime 은 국내 언론사 기준 KST(+09:00)로 간주한 뒤 UTC(+00:00)로 변환합니다.
     """
     if not isinstance(value, dt.datetime):
         return None
@@ -306,17 +307,28 @@ def format_kst_iso(value: dt.datetime | None) -> str | None:
     if value.tzinfo is None or value.utcoffset() is None:
         localized = value.replace(tzinfo=KST_OFFSET)
     else:
-        localized = value.astimezone(KST_OFFSET)
-    if localized.year < MIN_VALID_YEAR:
+        localized = value
+    utc_dt = localized.astimezone(UTC_OFFSET)
+    if utc_dt.year < MIN_VALID_YEAR:
         return None
-    return localized.isoformat(timespec="seconds")
+    return utc_dt.isoformat(timespec="seconds")
 
 
-def parse_iso_datetime_kst(raw: str | None) -> str | None:
+def format_utc_date(value: dt.datetime | None) -> str | None:
     """
-    ISO-8601 또는 국내 언론사 날짜·시각 문자열을 KST 초 단위 ISO-8601 로 정규화합니다.
+    datetime 객체를 UTC 기준 일자 문자열('YYYY-MM-DD')로 변환합니다.
+    naive datetime 은 KST(+09:00)로 간주한 뒤 UTC 일자를 계산합니다.
+    """
+    utc_iso = format_utc_iso(value)
+    return utc_iso[:10] if utc_iso is not None else None
+
+
+def parse_iso_datetime_utc(raw: str | None) -> str | None:
+    """
+    ISO-8601 또는 국내 언론사 날짜·시각 문자열을 UTC 초 단위 ISO-8601('YYYY-MM-DDTHH:MM:SS+00:00')로 정규화합니다.
     - '2026-12-23T17:09:05+09:00', '2026-12-23T08:09:05Z', '2026-12-23 17:09:05',
       '2026.12.24 12:53', '2026/12/07 21:44' 등을 지원합니다.
+    - 타임존 오프셋이 없는 문자열은 KST(+09:00)로 해석해 UTC(+00:00)로 변환합니다.
     - 시간(HH:MM)이 없는 일자 전용 문자열('2026-12-23' 등), 빈 문자열, 파싱 불가 문자열,
       연도 < MIN_VALID_YEAR 는 None 을 돌려줍니다.
     """
@@ -340,7 +352,7 @@ def parse_iso_datetime_kst(raw: str | None) -> str | None:
     if tz_raw is None:
         tzinfo = KST_OFFSET
     elif tz_raw in ("Z", "z"):
-        tzinfo = dt.timezone.utc
+        tzinfo = UTC_OFFSET
     else:
         sign = 1 if tz_raw[0] == "+" else -1
         tz_digits = tz_raw[1:].replace(":", "")
@@ -354,7 +366,7 @@ def parse_iso_datetime_kst(raw: str | None) -> str | None:
         parsed = dt.datetime(year, month, day, hour, minute, second, tzinfo=tzinfo)
     except ValueError:
         return None
-    return format_kst_iso(parsed)
+    return format_utc_iso(parsed)
 
 
 def _is_article_jsonld_node(node: dict) -> bool:
@@ -415,9 +427,9 @@ def extract_jsonld_timestamps(soup) -> ArticleTimestamps:
 
     for node in article_nodes + other_nodes:
         if published_at is None:
-            published_at = parse_iso_datetime_kst(node.get("datePublished"))
+            published_at = parse_iso_datetime_utc(node.get("datePublished"))
         if modified_at is None:
-            modified_at = parse_iso_datetime_kst(node.get("dateModified"))
+            modified_at = parse_iso_datetime_utc(node.get("dateModified"))
         if published_at is not None and modified_at is not None:
             break
 
@@ -426,11 +438,11 @@ def extract_jsonld_timestamps(soup) -> ArticleTimestamps:
             if published_at is None:
                 m_pub = _JSONLD_DATE_PUBLISHED_RE.search(raw_text)
                 if m_pub:
-                    published_at = parse_iso_datetime_kst(m_pub.group(1))
+                    published_at = parse_iso_datetime_utc(m_pub.group(1))
             if modified_at is None:
                 m_mod = _JSONLD_DATE_MODIFIED_RE.search(raw_text)
                 if m_mod:
-                    modified_at = parse_iso_datetime_kst(m_mod.group(1))
+                    modified_at = parse_iso_datetime_utc(m_mod.group(1))
             if published_at is not None and modified_at is not None:
                 break
 
@@ -458,7 +470,7 @@ def extract_meta_timestamps(soup) -> ArticleTimestamps:
     def _pick(keys: tuple[str, ...]) -> str | None:
         for key in keys:
             for value in meta_values.get(key, ()):
-                normalized = parse_iso_datetime_kst(value)
+                normalized = parse_iso_datetime_utc(value)
                 if normalized is not None:
                     return normalized
         return None
@@ -487,13 +499,13 @@ def extract_article_timestamps(
     published_at = (
         jsonld.published_at
         or meta.published_at
-        or parse_iso_datetime_kst(dom_published_at)
-        or parse_iso_datetime_kst(fallback_published_at)
+        or parse_iso_datetime_utc(dom_published_at)
+        or parse_iso_datetime_utc(fallback_published_at)
     )
     modified_at = (
         jsonld.modified_at
         or meta.modified_at
-        or parse_iso_datetime_kst(dom_modified_at)
+        or parse_iso_datetime_utc(dom_modified_at)
     )
     return ArticleTimestamps(published_at=published_at, modified_at=modified_at)
 

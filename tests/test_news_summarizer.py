@@ -2332,7 +2332,7 @@ def test_main_propagates_timestamps_and_refreshes_on_reuse_and_legacy_none(main_
             "title": "신규 시각 기사",
             "url": "https://zdnet.co.kr/new",
             "published_date": "2026-12-23",
-            "published_at": "2026-12-23T17:09:05+09:00",
+            "published_at": "2026-12-23T08:09:05+00:00",
             "modified_at": None,
             "content": "충분한 신규 본문",
         },
@@ -2344,8 +2344,8 @@ def test_main_propagates_timestamps_and_refreshes_on_reuse_and_legacy_none(main_
             "title": "익일 수정된 재사용 기사",
             "url": "https://etnews.com/reused",
             "published_date": "2026-12-22",
-            "published_at": "2026-12-22T17:16:01+09:00",
-            "modified_at": "2026-12-23T10:34:37+09:00",
+            "published_at": "2026-12-22T08:16:01+00:00",
+            "modified_at": "2026-12-23T01:34:37+00:00",
             "content": "수정된 본문",
         },
     ])
@@ -2361,7 +2361,7 @@ def test_main_propagates_timestamps_and_refreshes_on_reuse_and_legacy_none(main_
             "https://zdnet.co.kr/new",
             "* 신규 요약",
             date="2026-12-23",
-            published_at="2026-12-23T17:09:05+09:00",
+            published_at="2026-12-23T08:09:05+00:00",
             modified_at=None,
         ),
         _result(
@@ -2377,8 +2377,8 @@ def test_main_propagates_timestamps_and_refreshes_on_reuse_and_legacy_none(main_
             "https://etnews.com/reused",
             "* 전일 요약",
             date="2026-12-22",
-            published_at="2026-12-22T17:16:01+09:00",
-            modified_at="2026-12-23T10:34:37+09:00",
+            published_at="2026-12-22T08:16:01+00:00",
+            modified_at="2026-12-23T01:34:37+00:00",
         ),
     ]
     upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)

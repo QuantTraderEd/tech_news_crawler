@@ -12,7 +12,7 @@
    - ZDNet(4): `반도체`, `자동차`, `배터리`, `컴퓨팅` (달력 3일)
    - 디일렉(3): `반도체`, `배터리`, `방산에너지` (달력 3일)
    - ETNews(3): `전자`, `SW`, `IT` (달력 2일)
-   - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 KST 초 단위)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 기존 `published_date`(`YYYY-MM-DD`)와 함께 저장합니다.
+   - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 UTC 초 단위 `+00:00`)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 UTC 기준 게시 일자(`published_date`, `YYYY-MM-DD`)와 함께 저장합니다.
    - 섹션별 부분 실패를 격리해 1개 섹션이 실패해도 나머지 섹션 수집·업로드·요약을 끝까지 수행한 뒤 종료 코드 `1` 로 알립니다.
 4. **Gemini 증분 요약 (`summarized_news.json`)**:
    - GCS 당일·전일 `summarized_news.json` 에서 같은 URL의 유효 요약을 재사용하고, 신규 기사만 통합 `GeminiClient` 로 호출합니다.
@@ -31,8 +31,8 @@
   - `etnews_{electronics,software,it}_articles.json`
   - `summarized_news.json`
 - **JSON 스키마**:
-  - `*_articles.json`: `title`, `url`, `published_date` (`YYYY-MM-DD`), `published_at` (ISO-8601 KST 초 단위 또는 `null`), `modified_at` (ISO-8601 KST 초 단위 또는 `null`), `content` (`author` 선택)
-  - `summarized_news.json`: `title`, `date` (`YYYY-MM-DD`), `published_at`, `modified_at`, `url`, `summary` (`(date, url)` 내림차순)
+  - `*_articles.json`: `title`, `url`, `published_date` (UTC `YYYY-MM-DD`), `published_at` (ISO-8601 UTC 초 단위 `+00:00` 또는 `null`), `modified_at` (ISO-8601 UTC 초 단위 `+00:00` 또는 `null`), `content` (`author` 선택)
+  - `summarized_news.json`: `title`, `date` (UTC `YYYY-MM-DD`), `published_at`, `modified_at`, `url`, `summary` (`(date, url)` 내림차순)
 - **보조 상태 경로**: `batch_state/tech_news_crawler.{lock,json}` (`news_data/` 와 분리)
 
 ## 개발 환경 설치
