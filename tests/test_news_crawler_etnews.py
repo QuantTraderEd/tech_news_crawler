@@ -404,12 +404,12 @@ def test_main_reads_up_to_max_pages(mocker, run_main):
     assert ETNEWS_MAX_PAGES == 12
     MockCrawler.return_value.fetch_articles.assert_called_once_with(target_page_num=ETNEWS_MAX_PAGES)
     MockCrawler.return_value.set_target_date_range.assert_called_once_with(
-        KST.localize(dt.datetime(2025, 6, 27)), KST.localize(dt.datetime(2025, 6, 29)))
+        dt.datetime(2025, 6, 27, tzinfo=dt.timezone.utc), dt.datetime(2025, 6, 29, tzinfo=dt.timezone.utc))
 
 def test_main_saves_articles_and_logs_summary(mocker, mock_get, run_main, crawler_log, mock_sleep):
     """목록부터 본문까지 채운 항목을 저장하고 집계 로그를 남긴다. 기사마다 1~3초를 쉰다."""
     pages = {
-        page_url(1): list_page(list_item(101), list_item(102, "2025-06-27 00:00")),
+        page_url(1): list_page(list_item(101), list_item(102, "2025-06-27 09:00")),
         page_url(2): list_page(list_item(103, OUT_OF_RANGE)),
         SITE_URL + "101": ARTICLE_HTML,
         SITE_URL + "102": '<html><body><div class="article_body"></div></body></html>',
@@ -419,9 +419,9 @@ def test_main_saves_articles_and_logs_summary(mocker, mock_get, run_main, crawle
 
     assert run_main() == ("etnews_electronics_articles.json", [
         {"title": "지어낸 기사 제목 101", "url": SITE_URL + "101", "published_date": "2025-06-28",
-         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT},
+         "published_at": "2025-06-28T01:00:00+00:00", "modified_at": None, "content": ARTICLE_TEXT},
         {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-27",
-         "published_at": "2025-06-27T00:00:00+09:00", "modified_at": None, "content": ""},
+         "published_at": "2025-06-27T00:00:00+00:00", "modified_at": None, "content": ""},
     ])
     assert mock_randint.call_args_list == [call(1, 3)] * 2
     assert mock_sleep.call_args_list == [call(1), call(3)]
@@ -450,7 +450,7 @@ def test_main_continues_when_list_page_cannot_be_parsed(mock_get, run_main, craw
 
     assert run_main() == ("etnews_electronics_articles.json", [
         {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-28",
-         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT}])
+         "published_at": "2025-06-28T01:00:00+00:00", "modified_at": None, "content": ARTICLE_TEXT}])
     assert parse_errors(crawler_log) == ["Error parsing page 1: 'href'"]
     assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건" in messages(crawler_log, "INFO")
 
@@ -791,11 +791,11 @@ def test_main_without_delay_keeps_sleeps_and_logs(
 
     assert run_main() == ("etnews_electronics_articles.json", [
         {"title": "지어낸 기사 제목 101", "url": article_url, "published_date": "2025-06-28",
-         "published_at": "2025-06-28T10:00:00+09:00", "modified_at": None, "content": ARTICLE_TEXT}])
+         "published_at": "2025-06-28T01:00:00+00:00", "modified_at": None, "content": ARTICLE_TEXT}])
 
     assert requested_urls(mock_get) == [page_url(1), page_url(2), article_url, article_url]
     assert mock_sleep.call_args_list == [call(2), call(3)]
-    start, end = "2025-06-27 00:00:00+09:00", "2025-06-29 00:00:00+09:00"
+    start, end = "2025-06-27 00:00:00+00:00", "2025-06-29 00:00:00+00:00"
     assert [(r.levelname, r.getMessage()) for r in crawler_log.records] == [
         ("INFO", f"ETNews NewsCrawler initialized for base URL: {BASE_URL}"),
         ("INFO", f"start_date=> {start}"),
@@ -989,14 +989,14 @@ def test_fetch_article_detail_extracts_jsonld_modified_and_ignores_dc_date(mock_
 
     assert detail == news_crawler_common.ArticleDetail(
         content="부제\n본문",
-        published_at="2026-12-23T17:16:01+09:00",
-        modified_at="2026-12-24T10:34:37+09:00",
+        published_at="2026-12-23T08:16:01+00:00",
+        modified_at="2026-12-24T01:34:37+00:00",
     )
     assert mock_get.call_count == 1
 
 
 def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_list_time(mock_get, run_main):
-    """JSON-LD/meta 가 없으면 DOM time 태그를 쓰고, 상세 요청이 실패해도 목록 published_at 은 유지된다."""
+    """JSON-LD/meta 가 없으면 DOM time 태그를 UTC 로 저장하고, 상세 요청이 실패해도 목록 UTC 시각은 유지된다."""
     html_dom_only = (
         '<html><head><meta name="DC.date.issued" content="2025-06-28"></head><body>'
         '<div class="timewrap"><div class="time"><time>발행일 : 2025-06-28 10:15</time></div></div>'
@@ -1016,11 +1016,11 @@ def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_li
     _, saved = run_main()
 
     assert saved[0]["published_date"] == "2025-06-28"
-    assert saved[0]["published_at"] == "2025-06-28T10:15:00+09:00"
+    assert saved[0]["published_at"] == "2025-06-28T01:15:00+00:00"
     assert saved[0]["modified_at"] is None
     assert saved[0]["content"] == "DOM 본문"
-    # 상세 요청 실패 시 목록 분 단위 시각 폴백 유지
+    # 상세 요청 실패 시 목록 분 단위 UTC 시각 폴백 유지
     assert saved[1]["published_date"] == "2025-06-27"
-    assert saved[1]["published_at"] == "2025-06-27T18:30:00+09:00"
+    assert saved[1]["published_at"] == "2025-06-27T09:30:00+00:00"
     assert saved[1]["modified_at"] is None
     assert saved[1]["content"] == REQUEST_FAIL_TEXT

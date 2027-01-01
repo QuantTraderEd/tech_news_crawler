@@ -4,10 +4,10 @@
 Cloud Run Job(tech-news-crawler)의 기본 ENTRYPOINT 이자 로컬 수동 실행 도구입니다.
 개별 서비스 모듈(src/services/news_crawler_*.py, news_summarizer.py, gcs_upload_json.py)의
 단독 CLI 실행 호환성은 유지하면서, 배치 실행에 필요한 섹션별 부분 실패 격리, 임시 작업 폴더,
-기준 일자(KST) 검증, 요약 전용(--only-summary) 복구 모드를 한곳에서 제공합니다.
+기준 일자(UTC) 검증, 요약 전용(--only-summary) 복구 모드를 한곳에서 제공합니다.
 
 사용 예:
-    python news_crawler_run.py                                      # KST 오늘 10개 섹션 수집·업로드·요약
+    python news_crawler_run.py                                      # UTC 오늘 10개 섹션 수집·업로드·요약
     python news_crawler_run.py --date 20261230                      # 지정 일자 전체 실행
     python news_crawler_run.py --media thelec --no-summary          # 디일렉만 재수집 (요약 제외)
     python news_crawler_run.py --date 20261230 --only-summary       # 요약 단계만 실행 (로컬은 --data-dir, 배치는 GCS)
@@ -38,8 +38,6 @@ import tempfile
 import contextlib
 from dataclasses import field, dataclass
 
-import pytz
-
 from src.services import (
     run_lock,
     batch_alert,
@@ -66,7 +64,7 @@ stream_log = logging.StreamHandler(sys.stdout)
 stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
-KST = pytz.timezone("Asia/Seoul")
+UTC = dt.timezone.utc
 DATE_FORMAT = "%Y%m%d"
 
 # GCS 저장 위치 (하류 tech_news_search 계약) 및 배치 상태 파일 (news_data/ 밖으로 격리)
@@ -256,13 +254,13 @@ def _format_error(exc: Exception) -> str:
     return _safe_text(f"{type(exc).__name__}: {exc}", max_len=ERROR_TEXT_MAX)
 
 
-def kst_today(now: dt.datetime | None = None) -> str:
-    """KST(Asia/Seoul) 기준 오늘 일자(YYYYMMDD)를 돌려줍니다."""
-    current = now if now is not None else dt.datetime.now(KST)
+def utc_today(now: dt.datetime | None = None) -> str:
+    """UTC 기준 오늘 일자(YYYYMMDD)를 돌려줍니다."""
+    current = now if now is not None else dt.datetime.now(UTC)
     if current.tzinfo is None:
-        current = KST.localize(current)
+        current = current.replace(tzinfo=UTC)
     else:
-        current = current.astimezone(KST)
+        current = current.astimezone(UTC)
     return current.strftime(DATE_FORMAT)
 
 
@@ -283,12 +281,12 @@ def resolve_target_date(
     positional_date: str | None = None,
     now: dt.datetime | None = None,
 ) -> str:
-    """--date/-d 와 위치 인자 일자를 검증해 기준 일자(YYYYMMDD)를 정합니다. 둘 다 없으면 KST 오늘입니다."""
+    """--date/-d 와 위치 인자 일자를 검증해 기준 일자(YYYYMMDD)를 정합니다. 둘 다 없으면 UTC 오늘입니다."""
     if date_opt and positional_date:
         raise UsageError("--date(-d) 와 위치 인자 일자를 동시에 지정할 수 없습니다.")
     raw = date_opt or positional_date
     if raw is None:
-        return kst_today(now)
+        return utc_today(now)
     return parse_date(raw)
 
 
@@ -409,7 +407,7 @@ def parse_args(argv: list[str] | None = None, *, raise_on_error: bool = False) -
     parser.add_argument(
         "--date", "-d",
         default=None,
-        help="뉴스 수집·요약 기준 일자 (YYYYMMDD, 기본값: KST 오늘)",
+        help="뉴스 수집·요약 기준 일자 (YYYYMMDD, 기본값: UTC 오늘)",
     )
     parser.add_argument(
         "positional_date",

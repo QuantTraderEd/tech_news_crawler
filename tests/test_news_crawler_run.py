@@ -39,8 +39,8 @@ def _collect_result(spec: runner.SectionSpec, work_dir: str, article_count: int 
             "title": f"{spec.key} 기사 {i}",
             "url": f"https://example.com/{spec.key}/{i}",
             "published_date": "2026-12-30",
-            "published_at": f"2026-12-30T09:0{i}:00+09:00",
-            "modified_at": f"2026-12-30T10:0{i}:00+09:00" if i == 0 else None,
+            "published_at": f"2026-12-30T00:0{i}:00+00:00",
+            "modified_at": f"2026-12-30T01:0{i}:00+00:00" if i == 0 else None,
             "content": "" if i < empty_count else f"본문 {i}",
         }
         for i in range(article_count)
@@ -113,18 +113,24 @@ def test_section_registry_file_names_and_media_mapping():
 # 일자 · 섹션 · 실행 모드 · 인자 검증
 # ============================================================
 
-def test_kst_today_uses_asia_seoul_not_utc():
-    """UTC 2026-12-30 16:00 은 KST 로 이미 2026-12-31 01:00 이므로 20261231 을 반환한다."""
+def test_utc_today_uses_utc_not_kst():
+    """KST 로 이미 다음 날(2026-12-31 01:00)이어도 UTC 기준 일자(20261230)를 반환하고, 00:00Z 부터 다음 날이다."""
     utc_time = dt.datetime(2026, 12, 30, 16, 0, tzinfo=pytz.UTC)
-    assert runner.kst_today(utc_time) == "20261231"
+    assert runner.utc_today(utc_time) == "20261230"
 
-    utc_before_midnight = dt.datetime(2026, 12, 30, 14, 59, tzinfo=pytz.UTC)
-    assert runner.kst_today(utc_before_midnight) == "20261230"
+    kst_next_day = dt.datetime(2026, 12, 31, 1, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    assert runner.utc_today(kst_next_day) == "20261230"
+
+    utc_midnight = dt.datetime(2026, 12, 31, 0, 0, tzinfo=pytz.UTC)
+    assert runner.utc_today(utc_midnight) == "20261231"
+
+    naive_utc = dt.datetime(2026, 12, 30, 23, 59)
+    assert runner.utc_today(naive_utc) == "20261230"
 
 
 def test_resolve_target_date_accepts_flag_or_positional_and_rejects_both_or_invalid():
-    """--date, 위치 인자, 기본값(KST 오늘)을 해석하고 동시 지정·잘못된 형식은 UsageError 를 올린다."""
-    fixed_now = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)  # KST 18:00
+    """--date, 위치 인자, 기본값(UTC 오늘)을 해석하고 동시 지정·잘못된 형식은 UsageError 를 올린다."""
+    fixed_now = dt.datetime(2026, 12, 30, 16, 0, tzinfo=pytz.UTC)  # KST 2026-12-31 01:00
     assert runner.resolve_target_date(None, None, now=fixed_now) == "20261230"
     assert runner.resolve_target_date("20261225", None, now=fixed_now) == "20261225"
     assert runner.resolve_target_date(None, "20261224", now=fixed_now) == "20261224"
@@ -807,7 +813,7 @@ def test_end_to_end_local_pipeline_with_real_summarizer_and_atomic_files(tmp_pat
     saved = json.loads((tmp_path / "summarized_news.json").read_text(encoding="utf-8"))
     assert len(saved) == 3
     assert all(set(item) == {"title", "date", "published_at", "modified_at", "url", "summary"} for item in saved)
-    assert all(item["published_at"].startswith("2026-12-30T09:0") for item in saved)
+    assert all(item["published_at"].startswith("2026-12-30T00:0") and item["published_at"].endswith("+00:00") for item in saved)
     assert sum(1 for item in saved if item["modified_at"] is not None) == 2
     assert all(item["summary"] == "* 핵심 요약 문장" for item in saved)
     sort_keys = [(item["date"], item["url"]) for item in saved]

@@ -1,6 +1,6 @@
 # tech_news_crawler
 
-국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 10개 섹션의 기사를 KST 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
+국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 10개 섹션의 기사를 UTC 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
 
 적재된 11개 JSON 산출물은 하류 검색·RAG 서비스(`tech_news_search`)가 매일 19:00 KST에 동기화합니다.
 
@@ -12,7 +12,7 @@
    - ZDNet(4): `반도체`, `자동차`, `배터리`, `컴퓨팅` (달력 3일)
    - 디일렉(3): `반도체`, `배터리`, `방산에너지` (달력 3일)
    - ETNews(3): `전자`, `SW`, `IT` (달력 2일)
-   - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 KST 초 단위)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 기존 `published_date`(`YYYY-MM-DD`)와 함께 저장합니다.
+   - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 UTC 초 단위 `+00:00`)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 UTC 기준 게시 일자(`published_date`, `YYYY-MM-DD`)와 함께 저장합니다.
    - 섹션별 부분 실패를 격리해 1개 섹션이 실패해도 나머지 섹션 수집·업로드·요약을 끝까지 수행한 뒤 종료 코드 `1` 로 알립니다.
 4. **Gemini 증분 요약 (`summarized_news.json`)**:
    - GCS 당일·전일 `summarized_news.json` 에서 같은 URL의 유효 요약을 재사용하고, 신규 기사만 통합 `GeminiClient` 로 호출합니다.
@@ -24,15 +24,15 @@
 
 ## 하류(`tech_news_search`) 데이터 계약
 
-- **GCS 경로**: `gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/` (KST 기준 일자)
+- **GCS 경로**: `gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/` (UTC 기준 일자)
 - **산출 파일 11개**:
   - `zdnet_{semiconductor,automotive,battery,computing}_articles.json`
   - `thelec_{semiconductor,battery,defense_energy}_articles.json`
   - `etnews_{electronics,software,it}_articles.json`
   - `summarized_news.json`
 - **JSON 스키마**:
-  - `*_articles.json`: `title`, `url`, `published_date` (`YYYY-MM-DD`), `published_at` (ISO-8601 KST 초 단위 또는 `null`), `modified_at` (ISO-8601 KST 초 단위 또는 `null`), `content` (`author` 선택)
-  - `summarized_news.json`: `title`, `date` (`YYYY-MM-DD`), `published_at`, `modified_at`, `url`, `summary` (`(date, url)` 내림차순)
+  - `*_articles.json`: `title`, `url`, `published_date` (UTC `YYYY-MM-DD`), `published_at` (ISO-8601 UTC 초 단위 `+00:00` 또는 `null`), `modified_at` (ISO-8601 UTC 초 단위 `+00:00` 또는 `null`), `content` (`author` 선택)
+  - `summarized_news.json`: `title`, `date` (UTC `YYYY-MM-DD`), `published_at`, `modified_at`, `url`, `summary` (`(date, url)` 내림차순)
 - **보조 상태 경로**: `batch_state/tech_news_crawler.{lock,json}` (`news_data/` 와 분리)
 
 ## 개발 환경 설치
@@ -59,7 +59,7 @@ python3.14 -m venv .venv
 ### 로컬 수동 실행
 
 ```bash
-# KST 오늘 10개 섹션 수집·업로드·요약
+# UTC 오늘 10개 섹션 수집·업로드·요약
 .venv/bin/python news_crawler_run.py
 # 또는 래퍼 스크립트 사용
 ./scripts/run_news_batch.sh
@@ -82,7 +82,7 @@ python3.14 -m venv .venv
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--date`, `-d`, 위치 인자 | KST 오늘 (`YYYYMMDD`) | 수집·요약 기준 일자 |
+| `--date`, `-d`, 위치 인자 | UTC 오늘 (`YYYYMMDD`) | 수집·요약 기준 일자 |
 | `--media MEDIA [...]` | 전체 (`zdnet`, `thelec`, `etnews`) | 지정한 매체만 처리 |
 | `--sections SECTION [...]` | 전체 10개 섹션 | 지정한 섹션 키만 처리 (예: `zdnet_semiconductor thelec_battery`) |
 | `--upload-gcs` / `--no-upload-gcs` | `--upload-gcs` | 수집 JSON 및 `summarized_news.json` 의 GCS 업로드 여부 |

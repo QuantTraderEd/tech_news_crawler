@@ -10,7 +10,6 @@ import traceback
 from collections import Counter
 from dataclasses import dataclass
 
-import pytz
 from google import genai
 from google.genai import types
 
@@ -34,7 +33,7 @@ stream_log = logging.StreamHandler(sys.stdout)
 stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
-kst_timezone = pytz.timezone('Asia/Seoul')
+utc_timezone = dt.timezone.utc
 
 # Gemini API 클라이언트 (지연 초기화). import 시점에는 config.json 을 읽지 않고 클라이언트를 만들지 않는다.
 # 테스트에서 news_summarizer.client 를 직접 교체(monkeypatch / patch.object)하면 get_gemini_client() 가 그 대역을 반환한다.
@@ -586,8 +585,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "base_ymd",
         type=str,
-        default=dt.datetime.now(kst_timezone).strftime("%Y%m%d"), # 기본값은 현재 날짜
-        help="뉴스 기준 일자 (yyyymmdd), 미입력 시 현재 날짜가 기본값",
+        default=dt.datetime.now(utc_timezone).strftime("%Y%m%d"), # 기본값은 UTC 현재 날짜
+        help="뉴스 기준 일자 (yyyymmdd), 미입력 시 UTC 현재 날짜가 기본값",
         nargs='?'
     )
     parser.add_argument(
