@@ -47,6 +47,7 @@ class ThelecNewsCrawler:
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
+        self._date_only_urls: set[str] = set()  # 목록에 시간 없이 YYYY-MM-DD 만 적혀 상세 시각 재검증이 필요한 URL
 
         self.end_date = dt.datetime.now(utc_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -85,12 +86,19 @@ class ThelecNewsCrawler:
 
     def _resolve_list_datetime(self, text: str) -> dt.datetime | None:
         """
-        목록에 적힌 게시 시각("MM-DD HH:MM", 예: "12-24 12:50")에 연도를 붙여 UTC datetime 으로 바꿉니다.
-        (목록 표기 시각은 국내 언론사 기준 KST(+09:00)로 해석한 뒤 UTC(+00:00)로 변환합니다.)
-        연도는 수집 기간 끝(end_date, KST 기준)의 해로 두고, 그 시각이 end_date + 1일보다 뒤면 한 해 앞으로 봅니다
-        (1월 초에 12월 글을 읽는 경우). 형식이 다르거나 없는 날짜면 None 을 돌려줍니다.
+        목록에 적힌 게시 시각을 KST(+09:00)로 해석한 뒤 UTC datetime 으로 바꿉니다.
+          - "MM-DD HH:MM" (올해 기사, 예: "01-01 15:44"): end_date(KST) 기준 연도를 붙여 해석
+          - "YYYY-MM-DD HH:MM" (예: "2026-12-31 15:44"): 그대로 해석
+          - "YYYY-MM-DD" (디일렉 연초 작년 기사 표기, 예: "2026-12-31"): KST 해당 일자 00:00 으로 해석
+        형식이 다르거나 없는 날짜면 None 을 돌려줍니다.
         """
         text = text.strip()
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?', text):
+            published_datetime = self._parse_date(text)
+            if published_datetime == PARSE_FAILED_DATETIME:
+                return None
+            return published_datetime.replace(tzinfo=news_crawler_common.KST_OFFSET).astimezone(utc_timezone)
+
         if not re.fullmatch(r'\d{2}-\d{2} \d{2}:\d{2}', text):
             return None
 
@@ -147,19 +155,35 @@ class ThelecNewsCrawler:
                 continue
             article_url = f"https://www.thelec.kr/news/articleView.html?idxno={article_id_match.group(1)}"
 
-            published_datetime = self._resolve_list_datetime(info_items[-1].get_text())
+            date_text = info_items[-1].get_text().strip()
+            published_datetime = self._resolve_list_datetime(date_text)
             if not published_datetime:
                 logger.debug(f"Skipping article (no date found): {title}")
                 continue
 
+            is_date_only = bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_text))
+            if is_date_only:
+                # 목록에 시간 없이 YYYY-MM-DD 만 표기된 경우(연초 작년 기사) KST 하루 전체가 수집 기간과
+                # 겹치는지 검사해 UTC 경계 누락을 막고, main() 에서 상세 시각으로 최종 검증한다.
+                day_end_utc = published_datetime + dt.timedelta(days=1) - dt.timedelta(microseconds=1)
+                in_range = day_end_utc >= self.start_date and published_datetime <= self.end_date
+            else:
+                in_range = self.start_date <= published_datetime <= self.end_date
+
             read_count += 1
-            if self.start_date <= published_datetime <= self.end_date:
+            if in_range:
                 author = info_items[0].get_text() if len(info_items) > 1 else ""
-                published_at = news_crawler_common.format_utc_iso(published_datetime)
+                if is_date_only:
+                    self._date_only_urls.add(article_url)
+                    published_date = date_text
+                    published_at = None
+                else:
+                    published_date = news_crawler_common.format_utc_date(published_datetime)
+                    published_at = news_crawler_common.format_utc_iso(published_datetime)
                 articles.append({
                     "title": title,
                     "url": article_url,
-                    "published_date": news_crawler_common.format_utc_date(published_datetime),
+                    "published_date": published_date,
                     "published_at": published_at,
                     "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
@@ -181,6 +205,7 @@ class ThelecNewsCrawler:
         """
         news_list = []
         seen_urls = set()
+        self._date_only_urls = set()
         consecutive_failures = 0
 
         str_start_date = self.start_date.strftime('%Y-%m-%d')
@@ -387,6 +412,9 @@ def main(
 
     if articles:
         logger.info(f"Found {len(articles)} recent {target_section_en} articles.")
+        raw_date_only = getattr(crawler, '_date_only_urls', None)
+        date_only_urls = raw_date_only if isinstance(raw_date_only, set) else set()
+        collected_articles = []
         for i, article in enumerate(articles):
             logger.info(f"\n--- Article {i + 1} ---")
             logger.info(f"Title: {article['title']}")
@@ -397,11 +425,22 @@ def main(
             logger.info(f"Content Snippet (first 100 chars): {detail.content[:100]}...")
             article['content'] = detail.content
             if detail.published_at:
+                if article['url'] in date_only_urls:
+                    detail_dt = dt.datetime.fromisoformat(detail.published_at)
+                    if detail_dt.tzinfo is None:
+                        detail_dt = detail_dt.replace(tzinfo=utc_timezone)
+                    if detail_dt < start_date or detail_dt > end_date:
+                        logger.info(
+                            f"상세 게시 시각이 수집 기간 밖이라 제외합니다: {article['url']} ({detail.published_at})"
+                        )
+                        continue
                 article['published_at'] = detail.published_at
                 article['published_date'] = detail.published_at[:10]
             else:
                 article.setdefault('published_at', None)
             article['modified_at'] = detail.modified_at
+            collected_articles.append(article)
+        articles = collected_articles
 
     # 뉴스 데이터 json 파일로 원자적 저장
     output_dir = data_dir if data_dir is not None else os.path.join(pjt_home_path, "data")
