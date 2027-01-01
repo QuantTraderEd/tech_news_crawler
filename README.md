@@ -1,6 +1,6 @@
 # tech_news_crawler
 
-국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 10개 섹션의 기사를 KST 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
+국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 10개 섹션의 기사를 UTC 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
 
 적재된 11개 JSON 산출물은 하류 검색·RAG 서비스(`tech_news_search`)가 매일 19:00 KST에 동기화합니다.
 
@@ -24,7 +24,7 @@
 
 ## 하류(`tech_news_search`) 데이터 계약
 
-- **GCS 경로**: `gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/` (KST 기준 일자)
+- **GCS 경로**: `gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/` (UTC 기준 일자)
 - **산출 파일 11개**:
   - `zdnet_{semiconductor,automotive,battery,computing}_articles.json`
   - `thelec_{semiconductor,battery,defense_energy}_articles.json`
@@ -59,7 +59,7 @@ python3.14 -m venv .venv
 ### 로컬 수동 실행
 
 ```bash
-# KST 오늘 10개 섹션 수집·업로드·요약
+# UTC 오늘 10개 섹션 수집·업로드·요약
 .venv/bin/python news_crawler_run.py
 # 또는 래퍼 스크립트 사용
 ./scripts/run_news_batch.sh
@@ -82,7 +82,7 @@ python3.14 -m venv .venv
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--date`, `-d`, 위치 인자 | KST 오늘 (`YYYYMMDD`) | 수집·요약 기준 일자 |
+| `--date`, `-d`, 위치 인자 | UTC 오늘 (`YYYYMMDD`) | 수집·요약 기준 일자 |
 | `--media MEDIA [...]` | 전체 (`zdnet`, `thelec`, `etnews`) | 지정한 매체만 처리 |
 | `--sections SECTION [...]` | 전체 10개 섹션 | 지정한 섹션 키만 처리 (예: `zdnet_semiconductor thelec_battery`) |
 | `--upload-gcs` / `--no-upload-gcs` | `--upload-gcs` | 수집 JSON 및 `summarized_news.json` 의 GCS 업로드 여부 |

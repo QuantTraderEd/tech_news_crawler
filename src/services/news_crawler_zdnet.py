@@ -7,7 +7,6 @@ import datetime as dt
 import traceback
 from typing import Dict, List
 
-import pytz
 import requests
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
@@ -26,10 +25,9 @@ stream_log = logging.StreamHandler(sys.stdout)
 stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
-kst_timezone = pytz.timezone('Asia/Seoul')
+utc_timezone = dt.timezone.utc
 
 # 날짜 파싱 실패 시 반환하는 값. 충분히 오래된 날짜라 수집 기간 필터에서 제외된다.
-# (dt.datetime.min 은 kst_timezone.localize() 에서 OverflowError 를 일으켜 사용할 수 없음)
 PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 
 # HTTP 요청 설정. 값은 공통 모듈에 있고, 이 모듈 이름으로도 쓸 수 있게 내보낸다.
@@ -56,7 +54,7 @@ class NewsCrawler_ZDNet:
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
 
-        self.end_date = dt.datetime.now(kst_timezone)
+        self.end_date = dt.datetime.now(utc_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
 
         logger.info(f"ZDNet NewsCrawler initialized for base URL: {self.base_url}")
@@ -174,8 +172,8 @@ class NewsCrawler_ZDNet:
 
             published_datetime = self._parse_date(article_datetime)
 
-            # Check if the article is within from start_date to end_date
-            published_datetime = kst_timezone.localize(published_datetime)
+            # 목록 표기 시각은 국내 언론사 기준 KST(+09:00)로 해석한 뒤 UTC(+00:00)로 변환해 필터링·저장한다.
+            published_datetime = published_datetime.replace(tzinfo=news_crawler_common.KST_OFFSET).astimezone(utc_timezone)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
                 published_at = news_crawler_common.format_utc_iso(published_datetime)
                 page_articles.append({
@@ -205,8 +203,8 @@ class NewsCrawler_ZDNet:
             logger.info(f'link: {article_link}')
             logger.info(f'article_datetime: {article_datetime}')
 
-            # Check if the article is within from start_date to end_date
-            published_datetime = kst_timezone.localize(article_datetime)
+            # 목록 링크 시각은 국내 언론사 기준 KST(+09:00)로 해석한 뒤 UTC(+00:00)로 변환해 필터링·저장한다.
+            published_datetime = article_datetime.replace(tzinfo=news_crawler_common.KST_OFFSET).astimezone(utc_timezone)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
                 published_at = news_crawler_common.format_utc_iso(published_datetime)
                 page_articles.append({
@@ -243,8 +241,8 @@ class NewsCrawler_ZDNet:
                 logger.info("skip article post...")
                 continue
 
-            # Check if the article is within from start_date to end_date
-            published_datetime = kst_timezone.localize(article_datetime)
+            # 목록 링크 시각은 국내 언론사 기준 KST(+09:00)로 해석한 뒤 UTC(+00:00)로 변환해 필터링·저장한다.
+            published_datetime = article_datetime.replace(tzinfo=news_crawler_common.KST_OFFSET).astimezone(utc_timezone)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
                 published_at = news_crawler_common.format_utc_iso(published_datetime)
                 page_articles.append({
@@ -412,7 +410,7 @@ def main(
     zdnet 뉴스 수집 메인 배치 함수.
     예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파해 상위 배치의 부분 실패 격리를 지원합니다.
     :param str target_section: 뉴스 수집 대상 색션 (반도체, 자동차, 배터리, 인공지능, 컴퓨팅)
-    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전전일 00:00 ~ 당일 24:00 (달력 3일)
+    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd, UTC), 수집 기간은 전전일 00:00Z ~ 당일 24:00Z (달력 3일)
     :param str | None data_dir: 출력 JSON 저장 디렉토리 (None 이면 기본 {pjt_home_path}/data)
     :return: SectionCollectResult 수집 결과 객체
     """
@@ -437,8 +435,7 @@ def main(
 
     ZDNET_URL = section_url_dict[target_section]
 
-    end_date = dt.datetime.strptime(base_ymd, "%Y%m%d")
-    end_date = kst_timezone.localize(end_date) + dt.timedelta(hours=24)
+    end_date = dt.datetime.strptime(base_ymd, "%Y%m%d").replace(tzinfo=utc_timezone) + dt.timedelta(hours=24)
     start_date = end_date - dt.timedelta(days=3)
 
     crawler = NewsCrawler_ZDNet(ZDNET_URL)
@@ -511,8 +508,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "base_ymd",
         type=str,
-        default=dt.datetime.now(kst_timezone).strftime("%Y%m%d"), # 기본값은 현재 날짜
-        help="뉴스 수집 기준 일자 (yyyymmdd), 미입력 시 현재 날짜가 기본값",
+        default=dt.datetime.now(utc_timezone).strftime("%Y%m%d"), # 기본값은 UTC 현재 날짜
+        help="뉴스 수집 기준 일자 (yyyymmdd), 미입력 시 UTC 현재 날짜가 기본값",
         nargs='?'
     )
 

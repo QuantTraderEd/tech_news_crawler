@@ -783,7 +783,7 @@ def run_main(tmp_path, mock_user_agent):
 def test_main_saves_author_and_logs_summary(mock_get, run_main, crawler_log):
     """목록부터 본문까지 채운 항목을 저장하고, 본문이 빈 기사 수를 집계 로그에 남긴다."""
     pages = {
-        BASE_URL: list_page(news_post(101), news_post(102, "2026.12.22 AM 08:00", reporter="")),
+        BASE_URL: list_page(news_post(101), news_post(102, "2026.12.22 AM 09:00", reporter="")),
         BASE_URL + "&page=2": list_page(news_post(103, OUT_OF_RANGE)),
         VIEW_URL + "101": DESKTOP_ARTICLE_HTML,
         VIEW_URL + "102": '<html><body><div id="articleBody"></div></body></html>',
@@ -794,8 +794,8 @@ def test_main_saves_author_and_logs_summary(mock_get, run_main, crawler_log):
         {"title": "지어낸 기사 제목 101", "url": VIEW_URL + "101", "published_date": "2026-12-24",
          "published_at": "2026-12-24T00:46:00+00:00", "modified_at": None,
          "author": "홍길동", "content": "\n".join(ARTICLE_LINES)},
-        {"title": "지어낸 기사 제목 102", "url": VIEW_URL + "102", "published_date": "2026-12-21",
-         "published_at": "2026-12-21T23:00:00+00:00", "modified_at": None,
+        {"title": "지어낸 기사 제목 102", "url": VIEW_URL + "102", "published_date": "2026-12-22",
+         "published_at": "2026-12-22T00:00:00+00:00", "modified_at": None,
          "author": "", "content": ""},
     ]
     summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
@@ -1463,8 +1463,8 @@ def test_main_without_delay_keeps_sleeps_and_logs(mock_get, mock_sleep, run_main
     content = "\n".join(ARTICLE_LINES)
     assert [(r.levelname, r.getMessage()) for r in crawler_log.records] == [
         ("INFO", f"ZDNet NewsCrawler initialized for base URL: {BASE_URL}"),
-        ("INFO", "start_date=> 2026-12-22 00:00:00+09:00"),
-        ("INFO", "end_date=> 2026-12-25 00:00:00+09:00"),
+        ("INFO", "start_date=> 2026-12-22 00:00:00+00:00"),
+        ("INFO", "end_date=> 2026-12-25 00:00:00+00:00"),
         ("INFO", f"--- Fetching recent articles from {BASE_URL} ---"),
         ("INFO", f"Fetching articles from {BASE_URL} published from 2026-12-22 to 2026-12-25"),
         ("INFO", f"Fetching page 1: {BASE_URL}"),

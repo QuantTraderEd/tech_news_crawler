@@ -4,7 +4,6 @@ import logging
 import datetime as dt
 import traceback
 
-import pytz
 from google.cloud import storage
 from google.api_core.exceptions import PreconditionFailed
 
@@ -20,7 +19,7 @@ stream_log = logging.StreamHandler(sys.stdout)
 stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
-kst_timezone = pytz.timezone('Asia/Seoul')
+utc_timezone = dt.timezone.utc
 
 class GcsGenerationConflict(Exception):
     """조건부 쓰기의 generation 조건이 맞지 않아(읽은 뒤 다른 실행이 파일을 바꾸거나 만들어) 올리지 않았을 때의 예외"""
@@ -160,8 +159,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "base_ymd",
         type=str,
-        default=dt.datetime.now(kst_timezone).strftime("%Y%m%d"), # 기본값은 현재 날짜
-        help="뉴스 데이터 기준 일자 (yyyymmdd), 미입력 시 현재 날짜가 기본값",
+        default=dt.datetime.now(utc_timezone).strftime("%Y%m%d"), # 기본값은 UTC 현재 날짜
+        help="뉴스 데이터 기준 일자 (yyyymmdd), 미입력 시 UTC 현재 날짜가 기본값",
         nargs='?'
     )
 

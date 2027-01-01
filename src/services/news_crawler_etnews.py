@@ -8,7 +8,6 @@ import datetime as dt
 import traceback
 from typing import Set, Dict, List, Tuple
 
-import pytz
 import requests
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
@@ -27,10 +26,9 @@ stream_log = logging.StreamHandler(sys.stdout)
 stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
-kst_timezone = pytz.timezone('Asia/Seoul')
+utc_timezone = dt.timezone.utc
 
 # 날짜 파싱 실패 시 반환하는 값. 충분히 오래된 날짜라 수집 기간 필터에서 제외된다.
-# (dt.datetime.min 은 kst_timezone.localize() 에서 OverflowError 를 일으켜 사용할 수 없음)
 PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 
 # 목록을 읽는 최대 쪽수
@@ -53,7 +51,7 @@ class NewsCrawlerEtnews:
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 요청의 연속 실패 차단 (목록 요청도 함께 센다)
 
-        self.end_date = dt.datetime.now(kst_timezone)
+        self.end_date = dt.datetime.now(utc_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
 
         logger.info(f"ETNews NewsCrawler initialized for base URL: {self.base_url}")
@@ -147,8 +145,8 @@ class NewsCrawlerEtnews:
 
             published_datetime = self._parse_date(article_datetime)
 
-            # Check if the article is within from start_date to end_date
-            published_datetime = kst_timezone.localize(published_datetime)
+            # 목록 표기 시각은 국내 언론사 기준 KST(+09:00)로 해석한 뒤 UTC(+00:00)로 변환해 필터링·저장한다.
+            published_datetime = published_datetime.replace(tzinfo=news_crawler_common.KST_OFFSET).astimezone(utc_timezone)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
                 page_urls.add(article_url)
                 if is_photo:
@@ -301,7 +299,7 @@ def main(
     etnews 뉴스 수집 메인 배치 함수.
     예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파해 상위 배치의 부분 실패 격리를 지원합니다.
     :param str target_section: 뉴스 수집 대상 색션 (전자, SW, IT)
-    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전일 00:00 ~ 당일 24:00 (달력 2일)
+    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd, UTC), 수집 기간은 전일 00:00Z ~ 당일 24:00Z (달력 2일)
     :param str | None data_dir: 출력 JSON 저장 디렉토리 (None 이면 기본 {pjt_home_path}/data)
     :return: SectionCollectResult 수집 결과 객체
     """
@@ -322,8 +320,7 @@ def main(
 
     ETNEWS_URL = section_url_dict[target_section]
 
-    end_date = dt.datetime.strptime(base_ymd, "%Y%m%d")
-    end_date = kst_timezone.localize(end_date) + dt.timedelta(hours=24)
+    end_date = dt.datetime.strptime(base_ymd, "%Y%m%d").replace(tzinfo=utc_timezone) + dt.timedelta(hours=24)
     start_date = end_date - dt.timedelta(days=2)
 
     crawler = NewsCrawlerEtnews(ETNEWS_URL)
@@ -397,8 +394,8 @@ if __name__ == '__main__':
     parser.add_argument(
         "base_ymd",
         type=str,
-        default=dt.datetime.now(kst_timezone).strftime("%Y%m%d"), # 기본값은 현재 날짜
-        help="뉴스 수집 기준 일자 (yyyymmdd), 미입력 시 현재 날짜가 기본값",
+        default=dt.datetime.now(utc_timezone).strftime("%Y%m%d"), # 기본값은 UTC 현재 날짜
+        help="뉴스 수집 기준 일자 (yyyymmdd), 미입력 시 UTC 현재 날짜가 기본값",
         nargs='?'
     )
 
