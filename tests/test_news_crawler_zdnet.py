@@ -326,13 +326,13 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     """data_dir 미지정 시 기본 data/ 경로로 원자적 저장하고 SectionCollectResult 를 반환한다."""
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
-        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01',
-         'published_at': '2024-01-01T09:00:00+09:00', 'modified_at': None, 'content': ''}
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2023-12-31',
+         'published_at': '2023-12-31T23:55:00+00:00', 'modified_at': None, 'content': ''}
     ]
     mock_crawler_instance.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(
         content="Full article content.",
-        published_at="2024-01-01T09:00:15+09:00",
-        modified_at="2024-01-01T11:30:00+09:00",
+        published_at="2024-01-01T00:00:15+00:00",
+        modified_at="2024-01-01T02:30:00+00:00",
     )
     MockCrawler.return_value = mock_crawler_instance
 
@@ -348,8 +348,8 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
         'title': 'Test Article',
         'url': 'http://fake.url',
         'published_date': '2024-01-01',
-        'published_at': '2024-01-01T09:00:15+09:00',
-        'modified_at': '2024-01-01T11:30:00+09:00',
+        'published_at': '2024-01-01T00:00:15+00:00',
+        'modified_at': '2024-01-01T02:30:00+00:00',
         'content': 'Full article content.',
     }]
     mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
@@ -559,7 +559,7 @@ def test_mobile_item_title_is_not_repeated(mock_get, ranged_crawler):
 
     assert ranged_crawler.fetch_articles(max_pages=1) == [
         {"title": title, "url": VIEW_URL + no, "published_date": "2026-12-24",
-         "published_at": "2026-12-24T09:40:10+09:00", "modified_at": None, "author": "전화평", "content": ""}]
+         "published_at": "2026-12-24T00:40:10+00:00", "modified_at": None, "author": "전화평", "content": ""}]
 
 def test_mobile_items_are_read_only_on_first_page(mock_get, ranged_crawler):
     """sub_news·top_news 는 1쪽에서만 읽는다."""
@@ -792,10 +792,10 @@ def test_main_saves_author_and_logs_summary(mock_get, run_main, crawler_log):
 
     assert run_main() == [
         {"title": "지어낸 기사 제목 101", "url": VIEW_URL + "101", "published_date": "2026-12-24",
-         "published_at": "2026-12-24T09:46:00+09:00", "modified_at": None,
+         "published_at": "2026-12-24T00:46:00+00:00", "modified_at": None,
          "author": "홍길동", "content": "\n".join(ARTICLE_LINES)},
-        {"title": "지어낸 기사 제목 102", "url": VIEW_URL + "102", "published_date": "2026-12-22",
-         "published_at": "2026-12-22T08:00:00+09:00", "modified_at": None,
+        {"title": "지어낸 기사 제목 102", "url": VIEW_URL + "102", "published_date": "2026-12-21",
+         "published_at": "2026-12-21T23:00:00+00:00", "modified_at": None,
          "author": "", "content": ""},
     ]
     summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
@@ -1056,11 +1056,11 @@ def test_newskey_carousel_only_articles_are_collected(mock_user_agent, mock_get)
 
     assert article_nos(articles) == [20261222100000, 20261224085155, 20261222182806]
     assert articles[1:] == [
-        {"title": "지어낸 새 기사 하나", "url": VIEW_URL + "20261224085155", "published_date": "2026-12-24",
-         "published_at": "2026-12-24T08:51:55+09:00", "modified_at": None,
+        {"title": "지어낸 새 기사 하나", "url": VIEW_URL + "20261224085155", "published_date": "2026-12-23",
+         "published_at": "2026-12-23T23:51:55+00:00", "modified_at": None,
          "author": "김윤희", "content": ""},
         {"title": "지어낸 새 기사 둘", "url": VIEW_URL + "20261222182806", "published_date": "2026-12-22",
-         "published_at": "2026-12-22T18:28:06+09:00", "modified_at": None,
+         "published_at": "2026-12-22T09:28:06+00:00", "modified_at": None,
          "author": "이기종", "content": ""},
     ]
 
@@ -1074,8 +1074,8 @@ def test_carousel_duplicate_keeps_news_post_with_byline_date(mock_get, ranged_cr
     ]
 
     assert ranged_crawler.fetch_articles() == [
-        {"title": "지어낸 목록 제목", "url": VIEW_URL + no, "published_date": "2026-12-24",
-         "published_at": "2026-12-24T00:05:00+09:00", "modified_at": None,
+        {"title": "지어낸 목록 제목", "url": VIEW_URL + no, "published_date": "2026-12-23",
+         "published_at": "2026-12-23T15:05:00+00:00", "modified_at": None,
          "author": "홍길동", "content": ""}]
 
 def test_out_of_range_carousel_items_are_skipped(mock_get, ranged_crawler):
@@ -1525,19 +1525,19 @@ def test_fetch_article_detail_extracts_jsonld_and_unmodified_none(mock_get, craw
 
     assert detail_mod == news_crawler_common.ArticleDetail(
         content="수정된 기사 본문",
-        published_at="2026-12-07T15:07:07+09:00",
-        modified_at="2026-12-07T21:44:21+09:00",
+        published_at="2026-12-07T06:07:07+00:00",
+        modified_at="2026-12-07T12:44:21+00:00",
     )
     assert detail_unmod == news_crawler_common.ArticleDetail(
         content="미수정 기사 본문",
-        published_at="2026-12-23T17:09:05+09:00",
+        published_at="2026-12-23T08:09:05+00:00",
         modified_at=None,
     )
     assert mock_get.call_count == 2
 
 
 def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_list_time(mock_get, run_main):
-    """JSON-LD/meta 가 없으면 DOM p.meta 시각을 쓰고, 상세 요청이 실패해도 목록 published_at 은 보존한다."""
+    """JSON-LD/meta 가 없으면 DOM p.meta 시각을 UTC 로 저장하고, 상세 요청이 실패해도 목록 UTC 시각은 보존한다."""
     html_dom_only = (
         '<html><body><p class="meta"><a href="/news/?lstcode=0050">반도체</a>'
         '<span>입력 :2026/12/24 09:46\xa0\xa0\xa0\xa0수정: 2026/12/24 14:20</span></p>'
@@ -1557,10 +1557,10 @@ def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_li
     saved = run_main()
 
     assert saved[0]["published_date"] == "2026-12-24"
-    assert saved[0]["published_at"] == "2026-12-24T09:46:00+09:00"
-    assert saved[0]["modified_at"] == "2026-12-24T14:20:00+09:00"
-    # 상세 요청 실패 시 목록 분 단위 시각 폴백 유지, modified_at 은 None
+    assert saved[0]["published_at"] == "2026-12-24T00:46:00+00:00"
+    assert saved[0]["modified_at"] == "2026-12-24T05:20:00+00:00"
+    # 상세 요청 실패 시 목록 분 단위 UTC 시각 폴백 유지, modified_at 은 None
     assert saved[1]["published_date"] == "2026-12-23"
-    assert saved[1]["published_at"] == "2026-12-23T17:10:00+09:00"
+    assert saved[1]["published_at"] == "2026-12-23T08:10:00+00:00"
     assert saved[1]["modified_at"] is None
     assert saved[1]["content"] == "타임아웃으로 기사 내용을 찾을 수 없습니다."

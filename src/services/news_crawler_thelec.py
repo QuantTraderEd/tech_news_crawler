@@ -150,11 +150,12 @@ class ThelecNewsCrawler:
             read_count += 1
             if self.start_date <= published_datetime <= self.end_date:
                 author = info_items[0].get_text() if len(info_items) > 1 else ""
+                published_at = news_crawler_common.format_utc_iso(published_datetime)
                 articles.append({
                     "title": title,
                     "url": article_url,
-                    "published_date": published_datetime.strftime('%Y-%m-%d'),
-                    "published_at": news_crawler_common.format_kst_iso(published_datetime),
+                    "published_date": news_crawler_common.format_utc_date(published_datetime),
+                    "published_at": published_at,
                     "modified_at": None,
                     "author": news_crawler_common.strip_reporter_suffix(author),
                     "content": ""
@@ -393,6 +394,7 @@ def main(
             article['content'] = detail.content
             if detail.published_at:
                 article['published_at'] = detail.published_at
+                article['published_date'] = detail.published_at[:10]
             else:
                 article.setdefault('published_at', None)
             article['modified_at'] = detail.modified_at

@@ -176,10 +176,10 @@ def test_fetch_articles_reads_section_list(mock_get, ranged_crawler):
 
     assert articles == [
         {"title": "단독 가나전자, 새 공장 착공", "url": "https://www.thelec.kr/news/articleView.html?idxno=101",
-         "published_date": "2026-12-24", "published_at": "2026-12-24T12:50:00+09:00", "modified_at": None,
+         "published_date": "2026-12-24", "published_at": "2026-12-24T03:50:00+00:00", "modified_at": None,
          "author": "문가나", "content": ""},
         {"title": "다라소재 시제품 공개", "url": "https://www.thelec.kr/news/articleView.html?idxno=102",
-         "published_date": "2026-12-22", "published_at": "2026-12-22T00:00:00+09:00", "modified_at": None,
+         "published_date": "2026-12-21", "published_at": "2026-12-21T15:00:00+00:00", "modified_at": None,
          "author": "편집부", "content": ""},
     ]
     # 날짜·섹션을 확인하려고 기사 화면을 따로 받지 않는다
@@ -493,12 +493,12 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
     mock_crawler_instance = MagicMock()
     mock_crawler_instance.fetch_articles.return_value = [
         {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01',
-         'published_at': '2024-01-01T10:00:00+09:00', 'modified_at': None, 'content': ''}
+         'published_at': '2024-01-01T01:00:00+00:00', 'modified_at': None, 'content': ''}
     ]
     mock_crawler_instance.fetch_article_detail.return_value = news_crawler_common.ArticleDetail(
         content="Full article content.",
-        published_at="2024-01-01T10:00:23+09:00",
-        modified_at="2024-01-01T10:03:22+09:00",
+        published_at="2024-01-01T01:00:23+00:00",
+        modified_at="2024-01-01T01:03:22+00:00",
     )
     MockCrawler.return_value = mock_crawler_instance
 
@@ -517,8 +517,8 @@ def test_main_success(mock_write_json, MockCrawler, mock_user_agent):
         'title': 'Test Article',
         'url': 'http://fake.url',
         'published_date': '2024-01-01',
-        'published_at': '2024-01-01T10:00:23+09:00',
-        'modified_at': '2024-01-01T10:03:22+09:00',
+        'published_at': '2024-01-01T01:00:23+00:00',
+        'modified_at': '2024-01-01T01:03:22+00:00',
         'content': 'Full article content.',
     }]
     mock_write_json.assert_called_once_with(expected_filepath, expected_data, indent=2)
@@ -588,10 +588,10 @@ def test_main_saves_articles_and_logs_summary(mock_get, run_main, crawler_log):
 
     assert saved == [
         {"title": "지어낸 기사 제목 101", "url": ARTICLE_URL + "101", "published_date": "2026-12-24",
-         "published_at": "2026-12-24T09:30:00+09:00", "modified_at": None,
+         "published_at": "2026-12-24T00:30:00+00:00", "modified_at": None,
          "author": "홍길동", "content": ARTICLE_TEXT},
-        {"title": "지어낸 기사 제목 102", "url": ARTICLE_URL + "102", "published_date": "2026-12-22",
-         "published_at": "2026-12-22T08:00:00+09:00", "modified_at": None,
+        {"title": "지어낸 기사 제목 102", "url": ARTICLE_URL + "102", "published_date": "2026-12-21",
+         "published_at": "2026-12-21T23:00:00+00:00", "modified_at": None,
          "author": "홍길동", "content": ""},
     ]
     summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
@@ -682,14 +682,14 @@ YEAR_END_ITEMS = [
 DEC31_ITEMS = [(6, "12-31 23:10"), *YEAR_END_ITEMS[6:]]
 
 @pytest.mark.parametrize("base_ymd, items, expected", [
-    # 기준 12-31: 수집 기간 끝(2027-01-01 00:00)의 해가 다음 해가 되는 날
-    ("20261231", DEC31_ITEMS, {6: "2026-12-31", 7: "2026-12-30", 8: "2026-12-29", 9: "2026-12-29"}),
+    # 기준 12-31: 수집 기간 필터는 KST 달력 3일, 저장 published_date 는 UTC 기준 일자
+    ("20261231", DEC31_ITEMS, {6: "2026-12-31", 7: "2026-12-29", 8: "2026-12-29", 9: "2026-12-28"}),
     ("20270101", YEAR_END_ITEMS,
-     {3: "2027-01-02", 4: "2027-01-01", 5: "2027-01-01", 6: "2026-12-31", 7: "2026-12-30"}),
+     {3: "2027-01-01", 4: "2027-01-01", 5: "2026-12-31", 6: "2026-12-31", 7: "2026-12-29"}),
     ("20270102", YEAR_END_ITEMS,
-     {2: "2027-01-02", 3: "2027-01-02", 4: "2027-01-01", 5: "2027-01-01", 6: "2026-12-31"}),
+     {2: "2027-01-01", 3: "2027-01-01", 4: "2027-01-01", 5: "2026-12-31", 6: "2026-12-31"}),
     ("20270103", YEAR_END_ITEMS,
-     {1: "2027-01-03", 2: "2027-01-02", 3: "2027-01-02", 4: "2027-01-01", 5: "2027-01-01"}),
+     {1: "2027-01-03", 2: "2027-01-01", 3: "2027-01-01", 4: "2027-01-01", 5: "2026-12-31"}),
 ], ids=["dec31", "jan1", "jan2", "jan3"])
 def test_main_resolves_year_across_new_year(mock_get, capture_saved, base_ymd, items, expected):
     """연도 없는 날짜를 연말·연초 실행에서 맞는 해로 풀고, 달력 3일(끝 시각 포함) 안의 글만 저장한다."""
@@ -932,14 +932,14 @@ def test_fetch_article_detail_member_only_still_extracts_timestamps(mock_get, cr
 
     assert detail == news_crawler_common.ArticleDetail(
         content="",
-        published_at="2026-12-15T17:00:23+09:00",
-        modified_at="2026-12-15T17:03:22+09:00",
+        published_at="2026-12-15T08:00:23+00:00",
+        modified_at="2026-12-15T08:03:22+00:00",
     )
     assert mock_get.call_count == 1
 
 
 def test_fetch_article_detail_dom_fallback_updated_and_plain(mock_get, crawler):
-    """JSON-LD 가 없을 때 li.info-update 와 일반 입력 li 에서 DOM 작성·수정 시각을 추출한다."""
+    """JSON-LD 가 없을 때 li.info-update 와 일반 입력 li 에서 DOM 작성·수정 시각을 UTC 로 추출한다."""
     html_updated = """
     <html><body>
       <ul class="breadcrumbs">
@@ -961,18 +961,18 @@ def test_fetch_article_detail_dom_fallback_updated_and_plain(mock_get, crawler):
 
     assert crawler.fetch_article_detail(ARTICLE_URL + "1") == news_crawler_common.ArticleDetail(
         content="업데이트 본문",
-        published_at="2026-12-24T12:50:00+09:00",
-        modified_at="2026-12-24T12:53:00+09:00",
+        published_at="2026-12-24T03:50:00+00:00",
+        modified_at="2026-12-24T03:53:00+00:00",
     )
     assert crawler.fetch_article_detail(ARTICLE_URL + "2") == news_crawler_common.ArticleDetail(
         content="일반 본문",
-        published_at="2026-12-22T15:45:00+09:00",
+        published_at="2026-12-22T06:45:00+00:00",
         modified_at=None,
     )
 
 
 def test_main_preserves_list_published_at_on_detail_request_failure(mock_get, run_main):
-    """상세 요청이 네트워크 오류로 실패해도 목록에서 얻은 published_at 은 유지되고 modified_at 은 None 이다."""
+    """상세 요청이 네트워크 오류로 실패해도 목록에서 얻은 UTC published_at 은 유지되고 modified_at 은 None 이다."""
     def fake_get(url, **kwargs):
         if "articleList" in url:
             if url.endswith("page=1"):
@@ -985,6 +985,6 @@ def test_main_preserves_list_published_at_on_detail_request_failure(mock_get, ru
     saved = run_main()
 
     assert saved[0]["published_date"] == "2026-12-24"
-    assert saved[0]["published_at"] == "2026-12-24T12:50:00+09:00"
+    assert saved[0]["published_at"] == "2026-12-24T03:50:00+00:00"
     assert saved[0]["modified_at"] is None
     assert saved[0]["content"].startswith("네트워크 오류:")
