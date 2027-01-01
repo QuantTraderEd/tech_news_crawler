@@ -113,18 +113,24 @@ def test_section_registry_file_names_and_media_mapping():
 # 일자 · 섹션 · 실행 모드 · 인자 검증
 # ============================================================
 
-def test_kst_today_uses_asia_seoul_not_utc():
-    """UTC 2026-12-30 16:00 은 KST 로 이미 2026-12-31 01:00 이므로 20261231 을 반환한다."""
+def test_utc_today_uses_utc_not_kst():
+    """KST 로 이미 다음 날(2026-12-31 01:00)이어도 UTC 기준 일자(20261230)를 반환하고, 00:00Z 부터 다음 날이다."""
     utc_time = dt.datetime(2026, 12, 30, 16, 0, tzinfo=pytz.UTC)
-    assert runner.kst_today(utc_time) == "20261231"
+    assert runner.utc_today(utc_time) == "20261230"
 
-    utc_before_midnight = dt.datetime(2026, 12, 30, 14, 59, tzinfo=pytz.UTC)
-    assert runner.kst_today(utc_before_midnight) == "20261230"
+    kst_next_day = dt.datetime(2026, 12, 31, 1, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    assert runner.utc_today(kst_next_day) == "20261230"
+
+    utc_midnight = dt.datetime(2026, 12, 31, 0, 0, tzinfo=pytz.UTC)
+    assert runner.utc_today(utc_midnight) == "20261231"
+
+    naive_utc = dt.datetime(2026, 12, 30, 23, 59)
+    assert runner.utc_today(naive_utc) == "20261230"
 
 
 def test_resolve_target_date_accepts_flag_or_positional_and_rejects_both_or_invalid():
-    """--date, 위치 인자, 기본값(KST 오늘)을 해석하고 동시 지정·잘못된 형식은 UsageError 를 올린다."""
-    fixed_now = dt.datetime(2026, 12, 30, 9, 0, tzinfo=pytz.UTC)  # KST 18:00
+    """--date, 위치 인자, 기본값(UTC 오늘)을 해석하고 동시 지정·잘못된 형식은 UsageError 를 올린다."""
+    fixed_now = dt.datetime(2026, 12, 30, 16, 0, tzinfo=pytz.UTC)  # KST 2026-12-31 01:00
     assert runner.resolve_target_date(None, None, now=fixed_now) == "20261230"
     assert runner.resolve_target_date("20261225", None, now=fixed_now) == "20261225"
     assert runner.resolve_target_date(None, "20261224", now=fixed_now) == "20261224"
