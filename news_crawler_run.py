@@ -1,5 +1,5 @@
 """
-국내 테크 뉴스(ZDNet·디일렉·ETNews 10개 섹션) 수집·GCS 업로드·Gemini 요약을 실행하는 통합 CLI 진입점.
+국내 테크 뉴스(ZDNet·디일렉·ETNews 12개 섹션) 수집·GCS 업로드·Gemini 요약을 실행하는 통합 CLI 진입점.
 
 Cloud Run Job(tech-news-crawler)의 기본 ENTRYPOINT 이자 로컬 수동 실행 도구입니다.
 개별 서비스 모듈(src/services/news_crawler_*.py, news_summarizer.py, gcs_upload_json.py)의
@@ -7,7 +7,7 @@ Cloud Run Job(tech-news-crawler)의 기본 ENTRYPOINT 이자 로컬 수동 실�
 기준 일자(UTC) 검증, 요약 전용(--only-summary) 복구 모드를 한곳에서 제공합니다.
 
 사용 예:
-    python news_crawler_run.py                                      # UTC 오늘 10개 섹션 수집·업로드·요약
+    python news_crawler_run.py                                      # UTC 오늘 12개 섹션 수집·업로드·요약
     python news_crawler_run.py --date 20261230                      # 지정 일자 전체 실행
     python news_crawler_run.py --media thelec --no-summary          # 디일렉만 재수집 (요약 제외)
     python news_crawler_run.py --date 20261230 --only-summary       # 요약 단계만 실행 (로컬은 --data-dir, 배치는 GCS)
@@ -121,6 +121,8 @@ SECTION_REGISTRY: tuple[SectionSpec, ...] = (
     SectionSpec("thelec_semiconductor", "thelec", "반도체", "semiconductor"),
     SectionSpec("thelec_battery", "thelec", "배터리", "battery"),
     SectionSpec("thelec_defense_energy", "thelec", "방산에너지", "defense_energy"),
+    SectionSpec("thelec_materials_equipment", "thelec", "소재장비", "materials_equipment"),
+    SectionSpec("thelec_display", "thelec", "디스플레이", "display"),
     SectionSpec("etnews_electronics", "etnews", "전자", "electronics"),
     SectionSpec("etnews_software", "etnews", "SW", "software"),
     SectionSpec("etnews_it", "etnews", "IT", "it"),
@@ -296,7 +298,7 @@ def resolve_sections(
 ) -> tuple[SectionSpec, ...]:
     """
     --media 와 --sections 조건에 맞는 섹션 목록을 SECTION_REGISTRY 순서로 돌려줍니다.
-    둘 다 지정하지 않으면 10개 전체 섹션입니다.
+    둘 다 지정하지 않으면 12개 전체 섹션입니다.
     """
     selected = list(SECTION_REGISTRY)
 
@@ -427,7 +429,7 @@ def parse_args(argv: list[str] | None = None, *, raise_on_error: bool = False) -
         nargs="+",
         default=None,
         metavar="SECTION",
-        help="지정한 섹션 키만 처리 (예: zdnet_semiconductor thelec_battery). 기본값: 전체 10개 섹션",
+        help="지정한 섹션 키만 처리 (예: zdnet_semiconductor thelec_battery). 기본값: 전체 12개 섹션",
     )
     parser.add_argument(
         "--upload-gcs",

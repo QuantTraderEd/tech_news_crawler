@@ -94,10 +94,10 @@ def _patch_all_crawlers(mocker, *, fail_keys: dict | None = None, counts_by_key:
 # ============================================================
 
 def test_section_registry_matches_news_summarizer_source_list_in_order():
-    """SECTION_REGISTRY 는 news_summarizer.NEWS_SOURCE_LIST 와 10개 키 및 순서가 완전히 일치해야 한다."""
+    """SECTION_REGISTRY 는 news_summarizer.NEWS_SOURCE_LIST 와 12개 키 및 순서가 완전히 일치해야 한다."""
     assert [spec.key for spec in runner.SECTION_REGISTRY] == news_summarizer.NEWS_SOURCE_LIST
-    assert len(runner.SECTION_REGISTRY) == 10
-    assert len(runner.SECTION_BY_KEY) == 10
+    assert len(runner.SECTION_REGISTRY) == 12
+    assert len(runner.SECTION_BY_KEY) == 12
 
 
 def test_section_registry_file_names_and_media_mapping():
@@ -145,13 +145,15 @@ def test_resolve_target_date_accepts_flag_or_positional_and_rejects_both_or_inva
 
 def test_resolve_sections_filters_and_preserves_registry_order():
     """--media 와 --sections 필터는 REGISTRY 순서를 유지하며, 잘못되거나 빈 교집합은 UsageError 를 올린다."""
-    assert len(runner.resolve_sections()) == 10
+    assert len(runner.resolve_sections()) == 12
 
     thelec_only = runner.resolve_sections(media=["thelec"])
     assert [s.key for s in thelec_only] == [
         "thelec_semiconductor",
         "thelec_battery",
         "thelec_defense_energy",
+        "thelec_materials_equipment",
+        "thelec_display",
     ]
 
     picked = runner.resolve_sections(sections=["etnews_it", "zdnet_battery"])
@@ -259,22 +261,22 @@ def test_dry_run_logs_plan_without_invoking_crawlers_or_creating_dir(tmp_path, m
     mock_upload.assert_not_called()
     mock_summary.assert_not_called()
     assert not nonexistent_dir.exists()
-    assert any("[드라이런]" in r.getMessage() and "대상 섹션=10개" in r.getMessage() for r in caplog.records)
+    assert any("[드라이런]" in r.getMessage() and "대상 섹션=12개" in r.getMessage() for r in caplog.records)
 
 
 # ============================================================
 # 전체 수집 · 업로드 · 요약 실행 및 옵션 검증
 # ============================================================
 
-def test_full_run_collects_uploads_and_summarizes_all_ten_sections(tmp_path, mocker):
-    """기본 실행은 10개 섹션 수집·개별 GCS 업로드 후 전체 10개 섹션으로 요약을 호출하고 종료 코드 0 을 돌려준다."""
+def test_full_run_collects_uploads_and_summarizes_all_twelve_sections(tmp_path, mocker):
+    """기본 실행은 12개 섹션 수집·개별 GCS 업로드 후 전체 12개 섹션으로 요약을 호출하고 종료 코드 0 을 돌려준다."""
     crawler_calls = _patch_all_crawlers(
         mocker,
         counts_by_key={"thelec_defense_energy": 0},  # 0건 섹션도 EMPTY 정상 처리
     )
     mock_upload = mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
     mock_summary = mocker.patch.object(
-        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=18)
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=22)
     )
 
     args = runner.parse_args(["--date", "20261230", "--data-dir", str(tmp_path)])
@@ -283,11 +285,11 @@ def test_full_run_collects_uploads_and_summarizes_all_ten_sections(tmp_path, moc
     assert outcome.exit_code == 0
     assert outcome.result is not None
     assert outcome.result.ok is True
-    assert outcome.result.count(runner.SAVED) == 9
+    assert outcome.result.count(runner.SAVED) == 11
     assert outcome.result.count(runner.EMPTY) == 1
     assert outcome.result.count(runner.FAILED) == 0
     assert [key for key, _, _ in crawler_calls] == news_summarizer.NEWS_SOURCE_LIST
-    assert mock_upload.call_count == 10
+    assert mock_upload.call_count == 12
     mock_summary.assert_called_once_with(
         base_ymd="20261230",
         data_dir=str(tmp_path),
@@ -312,9 +314,48 @@ def test_no_upload_gcs_and_no_summary_flags(tmp_path, mocker):
         "thelec_semiconductor",
         "thelec_battery",
         "thelec_defense_energy",
+        "thelec_materials_equipment",
+        "thelec_display",
     ]
     mock_upload.assert_not_called()
     mock_summary.assert_not_called()
+
+
+def test_sections_filter_thelec_materials_equipment_and_display(tmp_path, mocker):
+    """--sections thelec_materials_equipment thelec_display 로 신규 디일렉 2개 섹션만 필터링해 수집·요약한다."""
+    crawler_calls = _patch_all_crawlers(mocker)
+    mock_upload = mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mock_summary = mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=4)
+    )
+
+    code = runner.main(
+        [
+            "--date", "20261230",
+            "--sections", "thelec_materials_equipment", "thelec_display",
+            "--data-dir", str(tmp_path),
+        ],
+        env={},
+    )
+
+    assert code == 0
+    assert crawler_calls == [
+        ("thelec_materials_equipment", "20261230", str(tmp_path)),
+        ("thelec_display", "20261230", str(tmp_path)),
+    ]
+    assert [call.kwargs["target_section"] for call in news_crawler_thelec.main.call_args_list] == [
+        "소재장비",
+        "디스플레이",
+    ]
+    news_crawler_zdnet.main.assert_not_called()
+    news_crawler_etnews.main.assert_not_called()
+    assert mock_upload.call_count == 2
+    mock_summary.assert_called_once_with(
+        base_ymd="20261230",
+        data_dir=str(tmp_path),
+        sources=["thelec_materials_equipment", "thelec_display"],
+        upload_gcs=True,
+    )
 
 
 def test_no_upload_gcs_passes_upload_gcs_false_to_summarizer(tmp_path, mocker):
@@ -341,20 +382,20 @@ def test_no_upload_gcs_passes_upload_gcs_false_to_summarizer(tmp_path, mocker):
 # 부분 실패 격리 · 전 섹션 실패 보호 검증 (§5.1)
 # ============================================================
 
-def test_partial_crawl_failure_continues_remaining_nine_and_returns_exit_1(tmp_path, mocker):
-    """10개 섹션 중 1개가 수집 예외를 내도 나머지 9개 수집·업로드·요약이 완료되고 종료 코드 1 을 반환한다."""
+def test_partial_crawl_failure_continues_remaining_eleven_and_returns_exit_1(tmp_path, mocker):
+    """12개 섹션 중 1개가 수집 예외를 내도 나머지 11개 수집·업로드·요약이 완료되고 종료 코드 1 을 반환한다."""
     crawler_calls = _patch_all_crawlers(mocker, fail_keys={"thelec_battery": RuntimeError("site down")})
     mock_upload = mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
     mock_summary = mocker.patch.object(
-        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=9)
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=11)
     )
 
     args = runner.parse_args(["--date", "20261230", "--data-dir", str(tmp_path)])
     outcome = runner.execute(args, batch_mode=False, env={})
 
     assert outcome.exit_code == 1
-    assert len(crawler_calls) == 10
-    assert mock_upload.call_count == 9
+    assert len(crawler_calls) == 12
+    assert mock_upload.call_count == 11
     assert len(outcome.result.failures) == 1
     assert outcome.result.failures[0].section_key == "thelec_battery"
     assert outcome.result.failures[0].stage == "crawl"
@@ -369,9 +410,9 @@ def test_partial_crawl_failure_continues_remaining_nine_and_returns_exit_1(tmp_p
 
 
 @pytest.mark.parametrize("upload_failure", [2, RuntimeError("gcs broken")], ids=["nonzero_ret", "exception"])
-def test_partial_upload_failure_continues_remaining_nine_and_returns_exit_1(tmp_path, mocker, upload_failure):
-    """1개 섹션이 GCS 업로드에 실패해도 나머지 9개 수집·업로드·요약이 끝까지 수행되고 종료 코드 1 을 반환한다."""
-    _patch_all_crawlers(mocker)
+def test_partial_upload_failure_continues_remaining_eleven_and_returns_exit_1(tmp_path, mocker, upload_failure):
+    """1개 섹션이 GCS 업로드에 실패해도 나머지 11개 수집·업로드·요약이 끝까지 수행되고 종료 코드 1 을 반환한다."""
+    crawler_calls = _patch_all_crawlers(mocker)
 
     def fake_upload(*, local_file_path, **kwargs):
         if os.path.basename(local_file_path) == "etnews_it_articles.json":
@@ -380,15 +421,17 @@ def test_partial_upload_failure_continues_remaining_nine_and_returns_exit_1(tmp_
             return upload_failure
         return 0
 
-    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", side_effect=fake_upload)
+    mock_upload = mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", side_effect=fake_upload)
     mock_summary = mocker.patch.object(
-        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=9)
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=11)
     )
 
     args = runner.parse_args(["--date", "20261230", "--data-dir", str(tmp_path)])
     outcome = runner.execute(args, batch_mode=False, env={})
 
     assert outcome.exit_code == 1
+    assert len(crawler_calls) == 12
+    assert mock_upload.call_count == 12
     assert [f.section_key for f in outcome.result.failures] == ["etnews_it"]
     assert outcome.result.failures[0].stage == "upload"
     expected_sources = [k for k in news_summarizer.NEWS_SOURCE_LIST if k != "etnews_it"]
@@ -413,7 +456,7 @@ def test_all_sections_fail_skips_summary_and_preserves_existing_summarized_news(
     outcome = runner.execute(args, batch_mode=False, env={})
 
     assert outcome.exit_code == 1
-    assert len(outcome.result.failures) == 10
+    assert len(outcome.result.failures) == 12
     assert outcome.result.summary_result is None
     assert "성공한 섹션이 하나도 없어" in outcome.result.summary_error
     mock_summary.assert_not_called()
@@ -513,6 +556,60 @@ def test_only_summary_from_gcs_partial_missing_summarizes_remaining_and_returns_
         sources=["zdnet_semiconductor", "thelec_battery"],
         upload_gcs=True,
     )
+
+
+def test_only_summary_from_gcs_historical_date_missing_new_thelec_sections_returns_0(tmp_path, mocker):
+    """F2-1 배포 전 과거 일자 --only-summary --from-gcs 에서 기존 10개 섹션만 내려받고 신규 2개가 missing 이어도 정상 요약·종료 코드 0 을 반환한다."""
+    new_sections = ("thelec_materials_equipment", "thelec_display")
+    legacy_ten = tuple(k for k in news_summarizer.NEWS_SOURCE_LIST if k not in new_sections)
+    assert len(legacy_ten) == 10
+
+    def fake_download(*, sources, date_str, local_file_path, **kwargs):
+        for key in legacy_ten:
+            _collect_result(runner.SECTION_BY_KEY[key], local_file_path, article_count=1)
+        return gcs_download_json.NewsArticlesDownloadResult(
+            downloaded_sources=legacy_ten,
+            missing_sources=new_sections,
+            failed_sources=(),
+        )
+
+    mock_dl = mocker.patch.object(gcs_download_json, "download_news_articles_to_local", side_effect=fake_download)
+    mocker.patch.object(news_summarizer, "load_reuse_summaries", return_value={})
+    fake_client = mocker.MagicMock()
+    fake_response = mocker.MagicMock()
+    fake_response.text = "* 과거 일자 요약"
+    fake_client.models.generate_content.return_value = fake_response
+    mocker.patch.object(news_summarizer, "get_gemini_client", return_value=fake_client)
+    mock_upload = mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+
+    args = runner.parse_args(["--date", "20261220", "--only-summary", "--from-gcs", "--data-dir", str(tmp_path)])
+    outcome = runner.execute(args, batch_mode=False, env={})
+
+    assert outcome.exit_code == 0
+    assert outcome.result is not None
+    assert outcome.result.ok is True
+    assert outcome.result.failures == []
+    assert outcome.result.download_result is not None
+    assert outcome.result.download_result.downloaded_sources == legacy_ten
+    assert outcome.result.download_result.missing_sources == new_sections
+    assert outcome.result.download_result.failed_sources == ()
+    assert outcome.result.summary_result is not None
+    assert outcome.result.summary_result.missing_sources == new_sections
+    assert outcome.result.summary_result.counts["summarized"] == 10
+    mock_dl.assert_called_once_with(
+        sources=news_summarizer.NEWS_SOURCE_LIST,
+        date_str="20261220",
+        local_file_path=str(tmp_path),
+        bucket_name=runner.GCS_BUCKET_NAME,
+        gcs_base_path=runner.GCS_BASE_PATH,
+    )
+    mock_upload.assert_called_once_with(
+        local_file_path=str(tmp_path / "summarized_news.json"),
+        date_str="20261220",
+    )
+    saved = json.loads((tmp_path / "summarized_news.json").read_text(encoding="utf-8"))
+    assert len(saved) == 10
+    assert all(item["summary"] == "* 과거 일자 요약" for item in saved)
 
 
 def test_only_summary_from_gcs_all_missing_skips_summary_and_returns_1(tmp_path, mocker):
@@ -759,16 +856,20 @@ def test_cli_subprocess_dry_run_and_wrapper_script():
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "[드라이런]" in proc.stdout
-    assert "대상 섹션=10개" in proc.stdout
+    assert "대상 섹션=12개" in proc.stdout
 
+    wrapper_env = dict(os.environ)
+    wrapper_env["PATH"] = f"{os.path.dirname(sys.executable)}{os.pathsep}{wrapper_env.get('PATH', '')}"
     wrapper_proc = subprocess.run(
         ["bash", "scripts/run_news_batch.sh", "--date", "20261230", "--dry-run"],
         cwd=PROJECT_DIR,
+        env=wrapper_env,
         capture_output=True,
         text=True,
     )
     assert wrapper_proc.returncode == 0, f"stdout:\n{wrapper_proc.stdout}\nstderr:\n{wrapper_proc.stderr}"
     assert "[드라이런]" in wrapper_proc.stdout
+    assert "대상 섹션=12개" in wrapper_proc.stdout
 
     batch_dry = subprocess.run(
         [sys.executable, "news_crawler_run.py", "--date", "20261230", "--dry-run"],
