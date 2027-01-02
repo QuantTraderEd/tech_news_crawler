@@ -30,7 +30,7 @@ RUN mkdir -p data && chown app:app data
 
 USER app
 
-# 기본 실행은 KST 당일 3개 매체 10개 섹션 수집·GCS 업로드·Gemini 요약입니다.
+# 기본 실행은 UTC 당일 3개 매체 12개 섹션 수집·GCS 업로드·Gemini 요약입니다.
 # 특정 일자·매체 재실행은 Cloud Run Job 실행 시 --args 로 전달합니다.
 # 예: gcloud run jobs execute tech-news-crawler --region=asia-northeast3 --args=--date,20261230
 ENTRYPOINT ["python", "news_crawler_run.py"]
