@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time  # noqa: F401 - 요청 대기와 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
 import logging
 import datetime as dt
 import traceback
@@ -67,6 +68,15 @@ class ThelecNewsCrawler:
         """랜덤한 데스크톱 User-Agent를 사용하여 헤더를 업데이트합니다."""
         self.headers = news_crawler_common.build_headers(
             news_crawler_common.pick_desktop_user_agent(self.ua))
+
+    def _get_with_retry(self, url: str) -> requests.Response:
+        """
+        개발 VM 에서는 요청 직전에 잠시 쉬고(운영에서는 쉬지 않음), 새 데스크톱 헤더로 GET 요청합니다.
+        한 요청의 재시도는 같은 헤더로 하며, 재시도 사이에는 요청 대기를 더하지 않습니다.
+        """
+        news_crawler_common.wait_before_request()
+        self._update_headers()
+        return news_crawler_common.get_with_retry(url, self.headers, timeout=THELEC_REQUEST_TIMEOUT_SEC)
 
     def _parse_date(self, datetime_str: str) -> dt.datetime:
         """
@@ -222,8 +232,7 @@ class ThelecNewsCrawler:
 
             logger.info(f"Fetching page {page}: {url}")
             try:
-                self._update_headers()
-                response = news_crawler_common.get_with_retry(url, self.headers, timeout=THELEC_REQUEST_TIMEOUT_SEC)
+                response = self._get_with_retry(url)
                 response.encoding = 'utf-8'
                 soup = BeautifulSoup(response.text, 'html.parser')
 
@@ -261,9 +270,8 @@ class ThelecNewsCrawler:
         기사 화면을 요청하고 결과를 연속 실패 차단 장치에 넣습니다.
         재시도까지 하고도 실패한 요청만 실패로 셉니다. 403·404 처럼 재시도하지 않는 오류는 곧바로 돌아와 세지 않습니다.
         """
-        self._update_headers()
         try:
-            response = news_crawler_common.get_with_retry(article_url, self.headers, timeout=THELEC_REQUEST_TIMEOUT_SEC)
+            response = self._get_with_retry(article_url)
         except Exception as e:
             self._guard.record(not news_crawler_common.is_retryable_failure(e))
             if self._guard.blocked:
@@ -379,22 +387,26 @@ def main(
     """
     thelec 뉴스 수집 메인 배치 함수.
     예외 발생 시 프로세스를 종료(sys.exit)하지 않고 호출자로 전파해 상위 배치의 부분 실패 격리를 지원합니다.
-    :param str target_section: 뉴스 수집 대상 색션 (반도체, 배터리, 방산에너지)
+    :param str target_section: 뉴스 수집 대상 색션 (반도체, 배터리, 방산에너지, 소재장비, 디스플레이)
     :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd, UTC), 수집 기간은 전전일 00:00Z ~ 당일 24:00Z (달력 3일)
     :param str | None data_dir: 출력 JSON 저장 디렉토리 (None 이면 기본 {pjt_home_path}/data)
     :return: SectionCollectResult 수집 결과 객체
     """
 
     section_url_dict = {
-       "반도체": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2&view_type=sm",
-       "배터리": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N9&view_type=sm",
-       "방산에너지": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N6&view_type=sm",
+        "반도체": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2&view_type=sm",
+        "배터리": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N9&view_type=sm",
+        "방산에너지": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N6&view_type=sm",
+        "소재장비": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N3&view_type=sm",
+        "디스플레이": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N4&view_type=sm",
     }
 
     target_section_en_dict = {
         "반도체": "semiconductor",
         "배터리": "battery",
         "방산에너지": "defense_energy",
+        "소재장비": "materials_equipment",
+        "디스플레이": "display",
     }
 
     target_section_en = target_section_en_dict[target_section]
@@ -406,6 +418,11 @@ def main(
     # 타겟 섹션만 크롤링하도록 설정
     crawler = ThelecNewsCrawler(THELEC_URL, target_section=target_section)
     crawler.set_target_date_range(start_date, end_date)
+
+    if news_crawler_common.request_delay_enabled():
+        min_delay, max_delay = news_crawler_common.DEV_VM_REQUEST_DELAY_RANGE_SEC
+        logger.info(f"개발 VM 요청 대기: 요청마다 {min_delay:g}~{max_delay:g}초를 쉽니다 "
+                    f"({news_crawler_common.REQUEST_DELAY_ENV} 로 끌 수 있음)")
 
     logger.info(f"--- Fetching recent {target_section_en} articles from {THELEC_URL} ---")
     articles = crawler.fetch_articles(pages=THELEC_MAX_PAGES)
@@ -473,7 +490,7 @@ if __name__ == "__main__":
         "target_section",
         type=str,
         default="반도체",
-        choices=["반도체", "배터리", "방산에너지"],
+        choices=["반도체", "배터리", "방산에너지", "소재장비", "디스플레이"],
         help="뉴스 수집 대상 색션 [%(choices)s] default=[%(default)s]",
         metavar='target_section',
         nargs='?'
