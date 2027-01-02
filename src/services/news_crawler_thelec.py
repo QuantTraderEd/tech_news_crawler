@@ -47,6 +47,8 @@ class ThelecNewsCrawler:
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
+        self.last_list_anomaly: str = ""
+        self._last_page_read_count: int | None = None
         self._date_only_urls: set[str] = set()  # 목록에 시간 없이 YYYY-MM-DD 만 적혀 상세 시각 재검증이 필요한 URL
 
         self.end_date = dt.datetime.now(utc_timezone)
@@ -193,6 +195,7 @@ class ThelecNewsCrawler:
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
 
+        self._last_page_read_count = read_count
         if read_count == 0:
             logger.warning(f"디일렉 목록에서 기사 항목을 찾지 못했습니다(화면 구조가 바뀌었을 수 있음): {page_url or self.base_url}")
         return articles
@@ -203,6 +206,7 @@ class ThelecNewsCrawler:
         수집 기간 안의 새 기사가 없는 쪽을 만나거나, 요청한 섹션의 화면이 아니면 거기서 멈춥니다.
         1쪽 요청이 실패하면 빈 목록을 돌려주고, 그 뒤의 쪽은 실패가 이어질 때만 멈춥니다.
         """
+        self.last_list_anomaly = ""
         news_list = []
         seen_urls = set()
         self._date_only_urls = set()
@@ -228,15 +232,23 @@ class ThelecNewsCrawler:
                 soup = BeautifulSoup(response.text, 'html.parser')
 
                 if not self._is_requested_section(soup):
+                    if page == 1:
+                        self.last_list_anomaly = news_crawler_common.LIST_ANOMALY_SECTION_MISMATCH
                     break
+                self._last_page_read_count = None
                 page_articles = self._extract_section_from_page(soup, url)
+                if page == 1 and self._last_page_read_count == 0:
+                    self.last_list_anomaly = news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
 
             except Exception as e:
                 msg = traceback.format_exc()
                 logger.error(msg)
                 logger.error(f"Error fetching page {page}: {e}")
                 consecutive_failures += 1
-                if page == 1 or consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                if page == 1:
+                    self.last_list_anomaly = news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+                    break
+                if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
                     break
                 continue
 
@@ -449,6 +461,8 @@ def main(
     news_crawler_common.write_json_atomic(output_path, articles, indent=2)
     logger.info(f"Articles saved to {file_name}")
     empty_count = news_crawler_common.log_collect_summary(logger, file_name, articles)
+    _, content_failure_count = news_crawler_common.count_content_issues(articles)
+    guard_blocked, list_anomaly = news_crawler_common.extract_crawler_signals(crawler)
 
     return news_crawler_common.SectionCollectResult(
         media="thelec",
@@ -458,6 +472,9 @@ def main(
         file_path=output_path,
         article_count=len(articles),
         empty_content_count=empty_count,
+        content_failure_count=content_failure_count,
+        guard_blocked=guard_blocked,
+        list_anomaly=list_anomaly,
     )
 
 

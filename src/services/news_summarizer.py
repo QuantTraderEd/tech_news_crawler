@@ -141,15 +141,9 @@ NEWS_SOURCE_LIST = [
 ]
 
 # 크롤러(news_crawler_*.py)의 fetch_article_content() 가 본문을 받지 못했을 때 본문 대신 돌려주는 문구.
-# 크롤러의 반환값과 같아야 한다. 접두어 뒤에는 예외 메시지가 붙는다.
-CONTENT_FAILURE_TEXTS = (
-    "타임아웃으로 기사 내용을 찾을 수 없습니다.",
-    "요청 오류로 기사 내용을 찾을 수 없습니다.",
-    "기사 내용을 찾을 수 없습니다.",
-    "Content not found.",
-    "Content not found. (request fail!!)",
-)
-CONTENT_FAILURE_PREFIXES = ("네트워크 오류:", "파싱 오류:")
+# 단일 원천은 news_crawler_common 에 있으며, 기존 import·테스트 호환을 위해 여기서도 재노출한다.
+CONTENT_FAILURE_TEXTS = news_crawler_common.CONTENT_FAILURE_TEXTS
+CONTENT_FAILURE_PREFIXES = news_crawler_common.CONTENT_FAILURE_PREFIXES
 
 # 재사용할 수 있는 요약의 시작 형식(불렛 기호 + 공백 + 글자). 본문 없이 요청했을 때 Gemini 가 돌려주는
 # 거절 문구나 "가상의 요약" 은 대부분 이 형식으로 시작하지 않으므로 다음 날까지 재사용되지 않는다.
@@ -241,18 +235,7 @@ def summarize_news(news_item, num_sentences=3, client=None):
         logger.error(f"뉴스 ID {news_item.get('id', 'N/A')} 요약 중 오류 발생: {error_text}")
         return f"{SUMMARY_FAILURE_PREFIX} {error_text}"
 
-def has_usable_content(content) -> bool:
-    """
-    기사 본문을 요약할 수 있으면 True 를 돌려줍니다.
-    문자열이 아니거나, 비어 있거나, 크롤러의 수집 실패 문구이면 False 입니다.
-    CONTENT_FAILURE_TEXTS 는 전체가 같을 때만 실패로 봅니다(본문 중간에 같은 문장이 있는 기사는 정상).
-    """
-    if not isinstance(content, str):
-        return False
-    text = content.strip()
-    if not text or text in CONTENT_FAILURE_TEXTS:
-        return False
-    return not text.startswith(CONTENT_FAILURE_PREFIXES)
+has_usable_content = news_crawler_common.has_usable_content
 
 def is_reusable_summary(summary) -> bool:
     """

@@ -4,6 +4,7 @@ import json
 import logging
 import datetime as dt
 import subprocess
+from types import SimpleNamespace
 from collections import Counter
 
 import pytz
@@ -31,20 +32,36 @@ PROJECT_DIR = runner.PROJECT_DIR
 # 헬퍼
 # ============================================================
 
-def _collect_result(spec: runner.SectionSpec, work_dir: str, article_count: int = 2, empty_count: int = 0):
+def _collect_result(
+    spec: runner.SectionSpec,
+    work_dir: str,
+    article_count: int = 2,
+    empty_count: int = 0,
+    *,
+    content_failure_count: int = 0,
+    guard_blocked: bool = False,
+    list_anomaly: str = "",
+):
     """크롤러 main() 대역이 돌려줄 SectionCollectResult 와 실제 JSON 파일을 만든다."""
     file_path = os.path.join(work_dir, spec.file_name)
-    articles = [
-        {
-            "title": f"{spec.key} 기사 {i}",
-            "url": f"https://example.com/{spec.key}/{i}",
-            "published_date": "2026-12-30",
-            "published_at": f"2026-12-30T00:0{i}:00+00:00",
-            "modified_at": f"2026-12-30T01:0{i}:00+00:00" if i == 0 else None,
-            "content": "" if i < empty_count else f"본문 {i}",
-        }
-        for i in range(article_count)
-    ]
+    articles = []
+    for i in range(article_count):
+        if i < empty_count:
+            content = ""
+        elif i < empty_count + content_failure_count:
+            content = "기사 내용을 찾을 수 없습니다."
+        else:
+            content = f"본문 {i}"
+        articles.append(
+            {
+                "title": f"{spec.key} 기사 {i}",
+                "url": f"https://example.com/{spec.key}/{i}",
+                "published_date": "2026-12-30",
+                "published_at": f"2026-12-30T00:{i:02d}:00+00:00",
+                "modified_at": f"2026-12-30T01:{i:02d}:00+00:00" if i == 0 else None,
+                "content": content,
+            }
+        )
     news_crawler_common.write_json_atomic(file_path, articles, indent=2)
     return news_crawler_common.SectionCollectResult(
         media=spec.media,
@@ -54,6 +71,9 @@ def _collect_result(spec: runner.SectionSpec, work_dir: str, article_count: int 
         file_path=file_path,
         article_count=article_count,
         empty_content_count=empty_count,
+        content_failure_count=content_failure_count,
+        guard_blocked=guard_blocked,
+        list_anomaly=list_anomaly,
     )
 
 
@@ -65,10 +85,17 @@ def _summary_result(work_dir: str, *, summarized: int = 1, reused: int = 0, fail
     )
 
 
-def _patch_all_crawlers(mocker, *, fail_keys: dict | None = None, counts_by_key: dict | None = None):
+def _patch_all_crawlers(
+    mocker,
+    *,
+    fail_keys: dict | None = None,
+    counts_by_key: dict | None = None,
+    overrides_by_key: dict | None = None,
+):
     """3개 매체 크롤러의 main() 을 대역으로 바꾼다. 호출된 (key, base_ymd, data_dir) 목록을 돌려준다."""
     fail_keys = fail_keys or {}
     counts_by_key = counts_by_key or {}
+    overrides_by_key = overrides_by_key or {}
     calls = []
 
     def make_fake(media: str):
@@ -79,7 +106,10 @@ def _patch_all_crawlers(mocker, *, fail_keys: dict | None = None, counts_by_key:
             calls.append((spec.key, base_ymd, data_dir))
             if spec.key in fail_keys:
                 raise fail_keys[spec.key]
-            return _collect_result(spec, data_dir, article_count=counts_by_key.get(spec.key, 2))
+            kwargs = dict(overrides_by_key.get(spec.key, {}))
+            if "article_count" not in kwargs:
+                kwargs["article_count"] = counts_by_key.get(spec.key, 2)
+            return _collect_result(spec, data_dir, **kwargs)
 
         return fake_main
 
@@ -923,3 +953,518 @@ def test_run_result_summary_line_reflects_aborted_summary():
     line = res.summary_line()
     assert "요약 조기 중단(run_deadline_exceeded:" in line
     assert "미요약 7" in line
+
+
+# ============================================================
+# F1-2 Stage 2: ItemResult 이상 필드 전파 및 [수집 이상] WARNING 로그
+# ============================================================
+
+def test_item_result_defaults_unusable_count_and_positional_compat():
+    """ItemResult 신규 필드는 기본값·위치 인자 호환을 유지하고 unusable_content_count 를 합산한다."""
+    positional = runner.ItemResult(
+        "zdnet_semiconductor",
+        "zdnet",
+        "반도체",
+        runner.SAVED,
+        10,
+        2,
+        "/tmp/zdnet_semiconductor_articles.json",
+        "",
+        "",
+    )
+    assert positional.content_failure_count == 0
+    assert positional.guard_blocked is False
+    assert positional.list_anomaly == ""
+    assert positional.unusable_content_count == 2
+
+    with_anomalies = runner.ItemResult(
+        section_key="etnews_electronics",
+        media="etnews",
+        section="전자",
+        status=runner.SAVED,
+        article_count=18,
+        empty_content_count=1,
+        content_failure_count=14,
+        guard_blocked=True,
+        list_anomaly=news_crawler_common.LIST_ANOMALY_FETCH_FAILED,
+    )
+    assert with_anomalies.unusable_content_count == 15
+    assert with_anomalies.guard_blocked is True
+    assert with_anomalies.list_anomaly == news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+
+
+def test_collect_and_upload_section_propagates_anomaly_fields_across_statuses(tmp_path, mocker):
+    """collect_and_upload_section() 이 SAVED·EMPTY·업로드 FAILED 모든 경로에서 이상 필드를 전파한다."""
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+
+    # 1) SAVED 경로: 실패 문구 + guard_blocked
+    spec_saved = runner.SECTION_BY_KEY["etnews_electronics"]
+    mocker.patch.object(
+        runner,
+        "run_section_crawler",
+        return_value=_collect_result(
+            spec_saved,
+            str(tmp_path),
+            article_count=18,
+            empty_count=2,
+            content_failure_count=13,
+            guard_blocked=True,
+            list_anomaly="",
+        ),
+    )
+    saved_item = runner.collect_and_upload_section(spec_saved, "20270101", str(tmp_path), upload_gcs=True)
+    assert saved_item.status == runner.SAVED
+    assert saved_item.article_count == 18
+    assert saved_item.empty_content_count == 2
+    assert saved_item.content_failure_count == 13
+    assert saved_item.unusable_content_count == 15
+    assert saved_item.guard_blocked is True
+    assert saved_item.list_anomaly == ""
+
+    # 2) EMPTY 경로: 0건 + list_anomaly
+    spec_empty = runner.SECTION_BY_KEY["thelec_battery"]
+    mocker.patch.object(
+        runner,
+        "run_section_crawler",
+        return_value=_collect_result(
+            spec_empty,
+            str(tmp_path),
+            article_count=0,
+            empty_count=0,
+            content_failure_count=0,
+            guard_blocked=False,
+            list_anomaly=news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING,
+        ),
+    )
+    empty_item = runner.collect_and_upload_section(spec_empty, "20270101", str(tmp_path), upload_gcs=True)
+    assert empty_item.status == runner.EMPTY
+    assert empty_item.article_count == 0
+    assert empty_item.content_failure_count == 0
+    assert empty_item.guard_blocked is False
+    assert empty_item.list_anomaly == news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
+
+    # 3) 업로드 FAILED 경로: 이상 필드 보존
+    spec_failed = runner.SECTION_BY_KEY["zdnet_semiconductor"]
+    mocker.patch.object(
+        runner,
+        "run_section_crawler",
+        return_value=_collect_result(
+            spec_failed,
+            str(tmp_path),
+            article_count=5,
+            empty_count=1,
+            content_failure_count=4,
+            guard_blocked=True,
+            list_anomaly=news_crawler_common.LIST_ANOMALY_FETCH_FAILED,
+        ),
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", side_effect=RuntimeError("gcs down"))
+    failed_item = runner.collect_and_upload_section(spec_failed, "20270101", str(tmp_path), upload_gcs=True)
+    assert failed_item.status == runner.FAILED
+    assert failed_item.stage == "upload"
+    assert failed_item.article_count == 5
+    assert failed_item.empty_content_count == 1
+    assert failed_item.content_failure_count == 4
+    assert failed_item.unusable_content_count == 5
+    assert failed_item.guard_blocked is True
+    assert failed_item.list_anomaly == news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+
+
+def test_collect_and_upload_section_handles_minimal_fake_collect_result(tmp_path, mocker):
+    """크롤러 대역이 신규 이상 필드가 없거나 MagicMock 속성인 객체를 반환해도 기본값으로 안전하게 처리한다."""
+    spec = runner.SECTION_BY_KEY["zdnet_battery"]
+    fake_result = SimpleNamespace(
+        file_path=str(tmp_path / spec.file_name),
+        article_count=3,
+        empty_content_count=1,
+    )
+    mocker.patch.object(runner, "run_section_crawler", return_value=fake_result)
+
+    item = runner.collect_and_upload_section(spec, "20270101", str(tmp_path), upload_gcs=False)
+    assert item.status == runner.SAVED
+    assert item.article_count == 3
+    assert item.empty_content_count == 1
+    assert item.content_failure_count == 0
+    assert item.guard_blocked is False
+    assert item.list_anomaly == ""
+
+    mock_result = mocker.MagicMock()
+    mock_result.file_path = str(tmp_path / spec.file_name)
+    mock_result.article_count = 2
+    mock_result.empty_content_count = 0
+    mocker.patch.object(runner, "run_section_crawler", return_value=mock_result)
+
+    mock_item = runner.collect_and_upload_section(spec, "20270101", str(tmp_path), upload_gcs=False)
+    assert mock_item.content_failure_count == 0
+    assert mock_item.guard_blocked is False
+    assert mock_item.list_anomaly == ""
+
+
+def test_execute_logs_crawl_anomaly_warnings_and_keeps_exit_0(tmp_path, mocker, caplog):
+    """0건(list_anomaly 유/무)·실패 문구·guard_blocked 섹션에 [수집 이상] WARNING 을 남기되 exit_code=0 을 유지한다."""
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_battery": {"article_count": 0, "list_anomaly": ""},
+            "thelec_defense_energy": {
+                "article_count": 0,
+                "list_anomaly": news_crawler_common.LIST_ANOMALY_SECTION_MISMATCH,
+            },
+            "etnews_electronics": {
+                "article_count": 18,
+                "empty_count": 0,
+                "content_failure_count": 15,
+                "guard_blocked": True,
+            },
+            "zdnet_semiconductor": {
+                "article_count": 10,
+                "empty_count": 1,
+                "content_failure_count": 0,
+                "guard_blocked": True,
+                "list_anomaly": news_crawler_common.LIST_ANOMALY_FETCH_FAILED,
+            },
+            "etnews_it": {
+                "article_count": 8,
+                "empty_count": 1,
+                "content_failure_count": 3,
+                "guard_blocked": False,
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=5)
+    )
+
+    caplog.set_level(logging.INFO, logger=runner.logger.name)
+    args = runner.parse_args(
+        [
+            "--date",
+            "20270101",
+            "--sections",
+            "thelec_battery",
+            "thelec_defense_energy",
+            "etnews_electronics",
+            "zdnet_semiconductor",
+            "etnews_it",
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    outcome = runner.execute(args, batch_mode=False, env={})
+
+    assert outcome.exit_code == 0
+    assert outcome.result is not None
+    assert outcome.result.ok is True
+
+    warning_messages = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "[수집 이상]" in r.getMessage()
+    ]
+    assert warning_messages == [
+        "[수집 이상] zdnet_semiconductor: 비정상 본문 1/10건 (빈 본문 1, 실패 문구 0, guard_blocked=True, list_anomaly=list_fetch_failed)",
+        "[수집 이상] thelec_battery: 기사 0건 (list_anomaly=none)",
+        "[수집 이상] thelec_defense_energy: 기사 0건 (list_anomaly=section_mismatch)",
+        "[수집 이상] etnews_electronics: 비정상 본문 15/18건 (빈 본문 0, 실패 문구 15, guard_blocked=True)",
+        "[수집 이상] etnews_it: 비정상 본문 4/8건 (빈 본문 1, 실패 문구 3, guard_blocked=False)",
+    ]
+    info_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(m.startswith("[배치 요약] 일자=20270101") for m in info_messages)
+    assert any(m.startswith("[배치 종료] date=20270101 status=completed") for m in info_messages)
+
+
+def test_execute_does_not_log_crawl_anomaly_for_normal_minor_empty_content(tmp_path, mocker, caplog):
+    """소수 빈 본문만 있고 실패 문구·차단·목록 이상이 없는 정상 섹션에서는 [수집 이상] WARNING 을 출력하지 않는다."""
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_semiconductor": {
+                "article_count": 20,
+                "empty_count": 1,
+                "content_failure_count": 0,
+                "guard_blocked": False,
+                "list_anomaly": "",
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=19)
+    )
+
+    caplog.set_level(logging.WARNING, logger=runner.logger.name)
+    args = runner.parse_args(
+        ["--date", "20270101", "--sections", "thelec_semiconductor", "--data-dir", str(tmp_path)]
+    )
+    outcome = runner.execute(args, batch_mode=False, env={})
+
+    assert outcome.exit_code == 0
+    assert outcome.result is not None
+    assert outcome.result.ok is True
+    assert not any("[수집 이상]" in r.getMessage() for r in caplog.records)
+
+
+def test_execute_does_not_log_crawl_anomaly_in_only_summary_mode(tmp_path, mocker, caplog):
+    """--only-summary 모드에서는 크롤링을 수행하지 않으므로 [수집 이상] WARNING 이 출력되지 않는다."""
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=3)
+    )
+
+    caplog.set_level(logging.WARNING, logger=runner.logger.name)
+    args = runner.parse_args(["--date", "20270101", "--only-summary", "--data-dir", str(tmp_path)])
+    outcome = runner.execute(args, batch_mode=False, env={})
+
+    assert outcome.exit_code == 0
+    assert not any("[수집 이상]" in r.getMessage() for r in caplog.records)
+
+
+def test_execute_skips_failed_items_from_crawl_anomaly_warning(tmp_path, mocker, caplog):
+    """업로드 실패로 FAILED 처리된 섹션은 [섹션 실패 요약] ERROR 만 남기고 [수집 이상] WARNING 대상에서 제외한다."""
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "zdnet_semiconductor": {
+                "article_count": 0,
+                "list_anomaly": news_crawler_common.LIST_ANOMALY_FETCH_FAILED,
+            },
+            "thelec_battery": {"article_count": 4, "empty_count": 0},
+        },
+    )
+
+    def fail_zdnet_upload(*, local_file_path, **kwargs):
+        if os.path.basename(local_file_path) == "zdnet_semiconductor_articles.json":
+            raise RuntimeError("upload failed")
+        return 0
+
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", side_effect=fail_zdnet_upload)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=4)
+    )
+
+    caplog.set_level(logging.WARNING, logger=runner.logger.name)
+    args = runner.parse_args(
+        [
+            "--date",
+            "20270101",
+            "--sections",
+            "zdnet_semiconductor",
+            "thelec_battery",
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    outcome = runner.execute(args, batch_mode=False, env={})
+
+    assert outcome.exit_code == 1
+    assert not any("[수집 이상]" in r.getMessage() for r in caplog.records)
+    assert any("[섹션 실패 요약] zdnet_semiconductor" in r.getMessage() for r in caplog.records)
+
+
+# ============================================================
+# F1-2 Stage 3: run_batch() -> batch_alert [수집 경고] 통합 검증
+# ============================================================
+
+def test_run_batch_sends_crawl_warn_on_20270101_zero_article_incident_with_exit_0(mocker):
+    """전 섹션 예외 없음(exit 0)이지만 0건 섹션(2027-01-01 재현) 발생 시 [수집 경고] 를 발송하고 zero_article_streaks 를 기록한다."""
+    t0 = dt.datetime(2027, 1, 1, 9, 3, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2026-12-31T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_semiconductor": {"article_count": 2},
+            "thelec_battery": {"article_count": 0, "list_anomaly": ""},
+            "thelec_defense_energy": {
+                "article_count": 0,
+                "list_anomaly": news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING,
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=16)
+    )
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20270101"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "tech-news-crawler-q9dff"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`thelec_battery`: 기사 0건 (기간 내 일치 기사 없음 — 날짜 파싱 변경 또는 휴일 확인)" in sent[0]
+    assert "`thelec_defense_energy`: 기사 0건 (목록 컨테이너 미발견 — HTML 구조 변경 의심)" in sent[0]
+    assert "tech-news-crawler-q9dff" in sent[0]
+
+    saved = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved["last_run"]["status"] == "ok"
+    assert saved["last_run"]["zero_article_streaks"] == {
+        "thelec_battery": 1,
+        "thelec_defense_energy": 1,
+    }
+
+
+def test_run_batch_sends_crawl_warn_on_content_failure_spike_and_guard_blocked_with_exit_0(mocker):
+    """전 섹션 예외 없음(exit 0)이지만 본문 실패 문구 급증·소표본 전원 실패·guard_blocked 발생 시 [수집 경고] 를 발송한다."""
+    t0 = dt.datetime(2027, 1, 2, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2027-01-01T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "zero_article_streaks": {"thelec_battery": 1},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_battery": {"article_count": 5},
+            "etnews_electronics": {
+                "article_count": 18,
+                "empty_count": 0,
+                "content_failure_count": 15,
+                "guard_blocked": True,
+            },
+            "zdnet_battery": {
+                "article_count": 2,
+                "empty_count": 0,
+                "content_failure_count": 2,
+                "guard_blocked": False,
+            },
+            "thelec_semiconductor": {
+                "article_count": 20,
+                "empty_count": 1,
+                "content_failure_count": 0,
+                "guard_blocked": False,
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=10)
+    )
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20270102"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-content-warn"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`etnews_electronics`: 비정상 본문 15/18건 (83.3% — 빈 본문 0건, 수집 실패 문구 15건, 연속 실패 차단 발동)" in sent[0]
+    assert "`zdnet_battery`: 비정상 본문 2/2건 (100.0% — 빈 본문 0건, 수집 실패 문구 2건)" in sent[0]
+    assert "thelec_semiconductor" not in sent[0]
+    assert "기사 0건 섹션" not in sent[0]
+
+    saved = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved["last_run"]["status"] == "ok"
+    assert saved["last_run"]["zero_article_streaks"] == {}
+
+
+def test_run_batch_respects_crawler_env_tuning_in_batch_alert(mocker):
+    """run_batch(env=...) 의 CRAWLER_ZERO_ARTICLE_STREAK 설정이 notify_batch_run 으로 전달되어 경고를 제어한다."""
+    t0 = dt.datetime(2027, 1, 2, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2027-01-01T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "zero_article_streaks": {},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(mocker, overrides_by_key={"thelec_battery": {"article_count": 0}})
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=18)
+    )
+    sent = []
+
+    code1 = runner.run_batch(
+        ["--date", "20270102"],
+        env={
+            "CLOUD_RUN_JOB": "tech-news-crawler",
+            "CLOUD_RUN_EXECUTION": "exec-streak-1",
+            batch_alert.ENV_ZERO_ARTICLE_STREAK: "2",
+        },
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+    assert code1 == 0
+    assert sent == []
+    saved1 = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved1["last_run"]["zero_article_streaks"] == {"thelec_battery": 1}
+
+    t1 = t0 + dt.timedelta(days=1)
+    code2 = runner.run_batch(
+        ["--date", "20270103"],
+        env={
+            "CLOUD_RUN_JOB": "tech-news-crawler",
+            "CLOUD_RUN_EXECUTION": "exec-streak-2",
+            batch_alert.ENV_ZERO_ARTICLE_STREAK: "2",
+        },
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t1,
+    )
+    assert code2 == 0
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`thelec_battery`: 기사 0건 (2회 연속, 기간 내 일치 기사 없음 — 날짜 파싱 변경 또는 휴일 확인)" in sent[0]
+    saved2 = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved2["last_run"]["zero_article_streaks"] == {"thelec_battery": 2}

@@ -53,6 +53,7 @@ class NewsCrawler_ZDNet:
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
+        self.last_list_anomaly: str = ""
 
         self.end_date = dt.datetime.now(utc_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -137,6 +138,7 @@ class NewsCrawler_ZDNet:
         top_news = soup.find_all('div', class_='top_news') if page == 1 else []
 
         if page == 1 and (not news_posts) and (not sub_news):
+            self.last_list_anomaly = news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
             logger.warning("Not Found both news_posts and sub_news")
             logger.warning(f"No news items found on {self.base_url}")
             return page_articles
@@ -266,6 +268,7 @@ class NewsCrawler_ZDNet:
         1쪽 요청이 실패하면 빈 목록을 돌려주고, 그 뒤의 쪽은 실패가 이어질 때만 멈춥니다.
         ZDNet Korea의 HTML 구조에 맞춰져 있습니다.
         """
+        self.last_list_anomaly = ""
         news_list = []
         seen_urls = set()
         consecutive_failures = 0
@@ -288,7 +291,10 @@ class NewsCrawler_ZDNet:
                 logger.error(msg)
                 logger.error(f"Error fetching page {page}: {e}")
                 consecutive_failures += 1
-                if page == 1 or consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                if page == 1:
+                    self.last_list_anomaly = news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+                    break
+                if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
                     break
                 continue
 
@@ -474,6 +480,8 @@ def main(
     news_crawler_common.write_json_atomic(output_path, articles, indent=2)
     logger.info(f"Articles saved to {file_name}")
     empty_count = news_crawler_common.log_collect_summary(logger, file_name, articles)
+    _, content_failure_count = news_crawler_common.count_content_issues(articles)
+    guard_blocked, list_anomaly = news_crawler_common.extract_crawler_signals(crawler)
 
     return news_crawler_common.SectionCollectResult(
         media="zdnet",
@@ -483,6 +491,9 @@ def main(
         file_path=output_path,
         article_count=len(articles),
         empty_content_count=empty_count,
+        content_failure_count=content_failure_count,
+        guard_blocked=guard_blocked,
+        list_anomaly=list_anomaly,
     )
 
 
