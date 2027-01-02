@@ -1257,3 +1257,214 @@ def test_execute_skips_failed_items_from_crawl_anomaly_warning(tmp_path, mocker,
     assert outcome.exit_code == 1
     assert not any("[수집 이상]" in r.getMessage() for r in caplog.records)
     assert any("[섹션 실패 요약] zdnet_semiconductor" in r.getMessage() for r in caplog.records)
+
+
+# ============================================================
+# F1-2 Stage 3: run_batch() -> batch_alert [수집 경고] 통합 검증
+# ============================================================
+
+def test_run_batch_sends_crawl_warn_on_20270101_zero_article_incident_with_exit_0(mocker):
+    """전 섹션 예외 없음(exit 0)이지만 0건 섹션(2027-01-01 재현) 발생 시 [수집 경고] 를 발송하고 zero_article_streaks 를 기록한다."""
+    t0 = dt.datetime(2027, 1, 1, 9, 3, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2026-12-31T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_semiconductor": {"article_count": 2},
+            "thelec_battery": {"article_count": 0, "list_anomaly": ""},
+            "thelec_defense_energy": {
+                "article_count": 0,
+                "list_anomaly": news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING,
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=16)
+    )
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20270101"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "tech-news-crawler-q9dff"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`thelec_battery`: 기사 0건 (기간 내 일치 기사 없음 — 날짜 파싱 변경 또는 휴일 확인)" in sent[0]
+    assert "`thelec_defense_energy`: 기사 0건 (목록 컨테이너 미발견 — HTML 구조 변경 의심)" in sent[0]
+    assert "tech-news-crawler-q9dff" in sent[0]
+
+    saved = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved["last_run"]["status"] == "ok"
+    assert saved["last_run"]["zero_article_streaks"] == {
+        "thelec_battery": 1,
+        "thelec_defense_energy": 1,
+    }
+
+
+def test_run_batch_sends_crawl_warn_on_content_failure_spike_and_guard_blocked_with_exit_0(mocker):
+    """전 섹션 예외 없음(exit 0)이지만 본문 실패 문구 급증·소표본 전원 실패·guard_blocked 발생 시 [수집 경고] 를 발송한다."""
+    t0 = dt.datetime(2027, 1, 2, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2027-01-01T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "zero_article_streaks": {"thelec_battery": 1},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(
+        mocker,
+        overrides_by_key={
+            "thelec_battery": {"article_count": 5},
+            "etnews_electronics": {
+                "article_count": 18,
+                "empty_count": 0,
+                "content_failure_count": 15,
+                "guard_blocked": True,
+            },
+            "zdnet_battery": {
+                "article_count": 2,
+                "empty_count": 0,
+                "content_failure_count": 2,
+                "guard_blocked": False,
+            },
+            "thelec_semiconductor": {
+                "article_count": 20,
+                "empty_count": 1,
+                "content_failure_count": 0,
+                "guard_blocked": False,
+            },
+        },
+    )
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=10)
+    )
+    sent = []
+
+    code = runner.run_batch(
+        ["--date", "20270102"],
+        env={"CLOUD_RUN_JOB": "tech-news-crawler", "CLOUD_RUN_EXECUTION": "exec-content-warn"},
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+
+    assert code == 0
+    assert runner.LOCK_BLOB_NAME not in bucket.objects
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`etnews_electronics`: 비정상 본문 15/18건 (83.3% — 빈 본문 0건, 수집 실패 문구 15건, 연속 실패 차단 발동)" in sent[0]
+    assert "`zdnet_battery`: 비정상 본문 2/2건 (100.0% — 빈 본문 0건, 수집 실패 문구 2건)" in sent[0]
+    assert "thelec_semiconductor" not in sent[0]
+    assert "기사 0건 섹션" not in sent[0]
+
+    saved = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved["last_run"]["status"] == "ok"
+    assert saved["last_run"]["zero_article_streaks"] == {}
+
+
+def test_run_batch_respects_crawler_env_tuning_in_batch_alert(mocker):
+    """run_batch(env=...) 의 CRAWLER_ZERO_ARTICLE_STREAK 설정이 notify_batch_run 으로 전달되어 경고를 제어한다."""
+    t0 = dt.datetime(2027, 1, 2, 9, 0, tzinfo=pytz.UTC)
+    bucket = FakeBucket(clock=lambda: t0)
+    bucket.put(
+        batch_alert.STATE_BLOB,
+        json.dumps(
+            {
+                "version": 1,
+                "last_run": {
+                    "run_id": "exec-prev",
+                    "started_at": "2027-01-01T09:00:00Z",
+                    "status": "ok",
+                    "signature": "ok",
+                    "failed_sections": [],
+                    "section_streaks": {},
+                    "zero_article_streaks": {},
+                    "streak": 0,
+                    "since": None,
+                },
+                "pending": [],
+            }
+        ),
+    )
+    _patch_all_crawlers(mocker, overrides_by_key={"thelec_battery": {"article_count": 0}})
+    mocker.patch.object(gcs_upload_json, "upload_local_file_to_gcs", return_value=0)
+    mocker.patch.object(
+        news_summarizer, "main", side_effect=lambda **kw: _summary_result(kw["data_dir"], summarized=18)
+    )
+    sent = []
+
+    code1 = runner.run_batch(
+        ["--date", "20270102"],
+        env={
+            "CLOUD_RUN_JOB": "tech-news-crawler",
+            "CLOUD_RUN_EXECUTION": "exec-streak-1",
+            batch_alert.ENV_ZERO_ARTICLE_STREAK: "2",
+        },
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t0,
+    )
+    assert code1 == 0
+    assert sent == []
+    saved1 = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved1["last_run"]["zero_article_streaks"] == {"thelec_battery": 1}
+
+    t1 = t0 + dt.timedelta(days=1)
+    code2 = runner.run_batch(
+        ["--date", "20270103"],
+        env={
+            "CLOUD_RUN_JOB": "tech-news-crawler",
+            "CLOUD_RUN_EXECUTION": "exec-streak-2",
+            batch_alert.ENV_ZERO_ARTICLE_STREAK: "2",
+        },
+        bucket=bucket,
+        send=sent.append,
+        now=lambda: t1,
+    )
+    assert code2 == 0
+    assert len(sent) == 1
+    assert "[수집 경고]" in sent[0]
+    assert "`thelec_battery`: 기사 0건 (2회 연속, 기간 내 일치 기사 없음 — 날짜 파싱 변경 또는 휴일 확인)" in sent[0]
+    saved2 = json.loads(bucket.objects[batch_alert.STATE_BLOB]["data"].decode("utf-8"))
+    assert saved2["last_run"]["zero_article_streaks"] == {"thelec_battery": 2}
