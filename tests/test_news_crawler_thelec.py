@@ -1096,3 +1096,120 @@ def test_main_preserves_list_published_at_on_detail_request_failure(mock_get, ru
     assert saved[0]["published_at"] == "2026-12-24T03:50:00+00:00"
     assert saved[0]["modified_at"] is None
     assert saved[0]["content"].startswith("네트워크 오류:")
+
+
+# --- F1-2: 디일렉 목록 이상 · 빈 본문 vs 실패 문구 · 연속 실패 차단 계측 ---
+
+def test_main_reports_section_mismatch_and_ignores_second_page_mismatch(mock_get, mock_user_agent, ranged_crawler, tmp_path):
+    """1쪽 섹션 제목이 불일치하면 section_mismatch 를 기록하고, 2쪽 불일치에서는 설정하지 않는다."""
+    mock_get.return_value = make_response(list_page(list_item(101), title=ALL_TITLE))
+
+    result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == news_crawler_common.LIST_ANOMALY_SECTION_MISMATCH
+    assert result.guard_blocked is False
+
+    # 1쪽 정상, 2쪽 섹션 불일치 -> list_anomaly 미설정
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101))),
+        make_response(list_page(list_item(102), title=ALL_TITLE)),
+    ]
+    assert idxnos(ranged_crawler.fetch_articles()) == [101]
+    assert ranged_crawler.last_list_anomaly == ""
+
+
+def test_main_reports_list_container_missing_only_on_first_page(mock_get, mock_user_agent, tmp_path):
+    """1쪽에서 기사 항목을 0건 읽으면 list_container_missing 이고, 2쪽이 비어 있을 때는 설정하지 않는다."""
+    mock_get.return_value = make_response(
+        f'<html><head><title>{SEMI_TITLE}</title></head><body><div class="renamed-list"></div></body></html>'
+    )
+    missing_res = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert missing_res.article_count == 0
+    assert missing_res.list_anomaly == news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
+
+    # 1쪽 정상(1건), 2쪽 항목 0건 -> list_anomaly 는 ""
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101))),
+        make_response(list_page()),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+    ok_res = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert ok_res.article_count == 1
+    assert ok_res.list_anomaly == ""
+
+
+def test_main_reports_list_fetch_failed_on_first_page_exception(mock_get, mock_user_agent, tmp_path):
+    """1쪽 목록 요청이 예외로 실패하면 list_fetch_failed 를 기록한다."""
+    mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
+
+    result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+    assert result.guard_blocked is False
+
+
+def test_main_out_of_range_zero_articles_has_no_list_anomaly(mock_get, mock_user_agent, tmp_path):
+    """1쪽에서 기사를 읽었지만 모두 수집 기간 밖이라 0건이면 list_anomaly 는 빈 문자열이다."""
+    mock_get.return_value = make_response(list_page(list_item(101, OUT_OF_RANGE)))
+
+    result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == ""
+
+
+def test_main_separates_members_only_empty_and_selector_missing_failure(mock_get, mock_user_agent, crawler_log, tmp_path):
+    """회원 전용 기사(empty_content_count)와 본문 셀렉터 미발견(content_failure_count)을 분리 집계한다."""
+    page1 = list_page(list_item(101), list_item(102), list_item(103))
+    page2 = list_page(list_item(104, OUT_OF_RANGE))
+    members_only_html = '<article id="article-view-content-div"><p>회원전용기사</p></article>'
+    missing_body_html = '<html><body><div class="renamed-body"><p>본문</p></div></body></html>'
+
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            return make_response(page1 if "page=1" in url else page2)
+        if url.endswith("101"):
+            return make_response(DESKTOP_ARTICLE_HTML)
+        if url.endswith("102"):
+            return make_response(members_only_html)
+        return make_response(missing_body_html)
+
+    mock_get.side_effect = fake_get
+
+    result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 3
+    assert result.empty_content_count == 1
+    assert result.content_failure_count == 1
+    assert result.unusable_content_count == 2
+    assert result.guard_blocked is False
+    assert result.list_anomaly == ""
+    assert "[수집 집계] thelec_semiconductor_articles.json: 기간 내 기사 3건, 본문 빈 기사 1건" in messages(
+        crawler_log, "INFO"
+    )
+
+
+def test_main_reports_guard_blocked_after_consecutive_detail_failures(mock_get, mock_user_agent, tmp_path):
+    """상세 요청 3연속 실패로 FailureGuard 가 차단되면 guard_blocked=True 와 content_failure_count 를 반환한다."""
+    page1 = list_page(list_item(101), list_item(102), list_item(103), list_item(104))
+    page2 = list_page(list_item(105, OUT_OF_RANGE))
+
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            return make_response(page1 if "page=1" in url else page2)
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    result = thelec_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 4
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 4
+    assert result.unusable_content_count == 4
+    assert result.guard_blocked is True
+    assert result.list_anomaly == ""

@@ -50,6 +50,7 @@ class NewsCrawlerEtnews:
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 요청의 연속 실패 차단 (목록 요청도 함께 센다)
+        self.last_list_anomaly: str = ""
 
         self.end_date = dt.datetime.now(utc_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -172,6 +173,8 @@ class NewsCrawlerEtnews:
         읽지 못한 쪽(요청 실패, 목록 없음, 파싱 예외)은 건너뛰고(1쪽 포함), 이어서 MAX_CONSECUTIVE_PAGE_FAILURES 쪽을 읽지 못하면 멈춥니다.
         ETNews 의 HTML 구조에 맞춰져 있습니다.
         """
+        self.last_list_anomaly = ""
+        page1_anomaly = ""
         news_list = []
         seen_urls = set()
         consecutive_failures = 0
@@ -187,6 +190,8 @@ class NewsCrawlerEtnews:
             if html is None:
                 # 요청 실패 시 해당 페이지만 건너뛰고, 이미 수집한 기사는 유지한다.
                 logger.warning(f"Skip page {page_num}: failed to fetch list page.")
+                if page_num == 1:
+                    page1_anomaly = news_crawler_common.LIST_ANOMALY_FETCH_FAILED
                 consecutive_failures += 1
                 continue
 
@@ -198,6 +203,8 @@ class NewsCrawlerEtnews:
                 if not article_list_ul:
                     # 해당 페이지만 건너뛴다. (return [] 로 이전 페이지 결과까지 버리지 않도록)
                     logger.warning(f"Skip page {page_num}: could not find 'ul' inside the news_list container.")
+                    if page_num == 1:
+                        page1_anomaly = news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
                     consecutive_failures += 1
                     continue
                 page_articles, page_urls = self._extract_articles_from_page(article_list_ul)
@@ -206,6 +213,8 @@ class NewsCrawlerEtnews:
                 msg = traceback.format_exc()
                 logger.error(msg)
                 logger.error(f"Error parsing page {page_num}: {e}")
+                if page_num == 1:
+                    page1_anomaly = news_crawler_common.LIST_ANOMALY_FETCH_FAILED
                 consecutive_failures += 1
                 continue
 
@@ -219,6 +228,9 @@ class NewsCrawlerEtnews:
 
             if page_num == target_page_num:
                 logger.warning(f"쪽수 상한({target_page_num}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {page_url}")
+
+        if not news_list and page1_anomaly:
+            self.last_list_anomaly = page1_anomaly
 
         return news_crawler_common.dedupe_by_url(news_list)
 
@@ -360,6 +372,8 @@ def main(
     news_crawler_common.write_json_atomic(output_path, articles, indent=2)
     logger.info(f"Articles saved to {file_name}")
     empty_count = news_crawler_common.log_collect_summary(logger, file_name, articles)
+    _, content_failure_count = news_crawler_common.count_content_issues(articles)
+    guard_blocked, list_anomaly = news_crawler_common.extract_crawler_signals(crawler)
 
     return news_crawler_common.SectionCollectResult(
         media="etnews",
@@ -369,6 +383,9 @@ def main(
         file_path=output_path,
         article_count=len(articles),
         empty_content_count=empty_count,
+        content_failure_count=content_failure_count,
+        guard_blocked=guard_blocked,
+        list_anomaly=list_anomaly,
     )
 
 

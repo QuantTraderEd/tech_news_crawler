@@ -1104,3 +1104,147 @@ def test_extract_article_timestamps_independent_field_priority_and_fallbacks():
         published_at="2026-12-07T06:00:00+00:00",
         modified_at=None,
     )
+
+
+# --- F1-2: 공통 본문 유효성 판정 · 실패 문구 계측 · 크롤러 이상 신호 추출 ---
+
+def test_list_anomaly_and_content_failure_constants():
+    """목록 이상 코드 3종과 본문 수집 실패 문구 상수가 단일 원천에 정의되어 있다."""
+    assert common.LIST_ANOMALY_FETCH_FAILED == "list_fetch_failed"
+    assert common.LIST_ANOMALY_CONTAINER_MISSING == "list_container_missing"
+    assert common.LIST_ANOMALY_SECTION_MISMATCH == "section_mismatch"
+    assert common.CONTENT_FAILURE_TEXTS == (
+        "타임아웃으로 기사 내용을 찾을 수 없습니다.",
+        "요청 오류로 기사 내용을 찾을 수 없습니다.",
+        "기사 내용을 찾을 수 없습니다.",
+        "Content not found.",
+        "Content not found. (request fail!!)",
+    )
+    assert common.CONTENT_FAILURE_PREFIXES == ("네트워크 오류:", "파싱 오류:")
+
+
+@pytest.mark.parametrize("content", [
+    "본문",
+    "  본문\n",
+    "기사 내용을 찾을 수 없습니다. 라고 회사는 밝혔다",
+    "Content not found. 문구를 본문에 인용했다",
+    "네트워크 오류가 발생했다",
+])
+def test_has_usable_content_true(content):
+    """정상 본문이거나 실패 문구가 본문 일부인 경우, 콜론 없는 접두어 문구는 True 다."""
+    assert common.has_usable_content(content) is True
+
+
+@pytest.mark.parametrize("content", [
+    "",
+    "   ",
+    "\n\t",
+    None,
+    123,
+    [],
+    "타임아웃으로 기사 내용을 찾을 수 없습니다.",
+    "요청 오류로 기사 내용을 찾을 수 없습니다.",
+    "기사 내용을 찾을 수 없습니다.",
+    "Content not found.",
+    "Content not found. (request fail!!)",
+    "  기사 내용을 찾을 수 없습니다.\n",
+    "네트워크 오류: connection refused",
+    "파싱 오류: 'NoneType' object",
+    "  네트워크 오류: 연속 실패로 요청을 건너뜀  ",
+])
+def test_has_usable_content_false(content):
+    """비어 있거나 문자열이 아니거나 수집 실패 문구·접두어에 해당하면 False 다."""
+    assert common.has_usable_content(content) is False
+
+
+def test_count_content_issues_separates_empty_and_failure_texts():
+    """count_content_issues 는 빈 본문(비문자열 포함)과 수집 실패 문구를 정확히 분리 집계한다."""
+    assert common.count_content_issues([]) == (0, 0)
+
+    articles = [
+        {"content": "정상 본문 1"},
+        {"content": "기사 내용을 찾을 수 없습니다. 라고 관계자는 말했다"},  # 정상 본문
+        {"content": ""},                                              # empty
+        {"content": " \n\t "},                                        # empty
+        {"content": None},                                            # empty
+        {"content": 404},                                             # empty (non-str)
+        {"title": "content 키 없음"},                                  # empty
+        {"content": "기사 내용을 찾을 수 없습니다."},                    # failure text
+        {"content": "  Content not found.\n"},                        # failure text
+        {"content": "Content not found. (request fail!!)"},           # failure text
+        {"content": "타임아웃으로 기사 내용을 찾을 수 없습니다."},         # failure text
+        {"content": "요청 오류로 기사 내용을 찾을 수 없습니다."},         # failure text
+        {"content": "네트워크 오류: connection refused"},              # failure prefix
+        {"content": "파싱 오류: bad html"},                            # failure prefix
+    ]
+    assert common.count_content_issues(articles) == (5, 7)
+
+
+def test_extract_crawler_signals_real_object_and_magic_mock():
+    """실제 크롤러 속성값은 그대로 추출하고, MagicMock·비정상 타입 속성은 기본값(False, '')으로 안전 방어한다."""
+    class DummyCrawler:
+        def __init__(self, blocked=False, anomaly=""):
+            self._guard = common.FailureGuard()
+            self._guard.blocked = blocked
+            self.last_list_anomaly = anomaly
+
+    assert common.extract_crawler_signals(DummyCrawler()) == (False, "")
+    assert common.extract_crawler_signals(
+        DummyCrawler(blocked=True, anomaly=common.LIST_ANOMALY_CONTAINER_MISSING)
+    ) == (True, "list_container_missing")
+
+    # MagicMock 의 기본 속성은 truthy 객체이지만 bool/str 타입 가드로 False / "" 반환
+    mock_crawler = MagicMock()
+    assert common.extract_crawler_signals(mock_crawler) == (False, "")
+
+    # 명시적으로 bool/str 을 지정한 MagicMock 은 정상 추출
+    mock_crawler._guard.blocked = True
+    mock_crawler.last_list_anomaly = common.LIST_ANOMALY_SECTION_MISMATCH
+    assert common.extract_crawler_signals(mock_crawler) == (True, "section_mismatch")
+
+    # 속성이 없거나 타입이 잘못된 객체도 안전하게 기본값 반환
+    class BrokenCrawler:
+        class _Guard:
+            blocked = 1
+
+        _guard = _Guard()
+        last_list_anomaly = 999
+
+    assert common.extract_crawler_signals(object()) == (False, "")
+    assert common.extract_crawler_signals(BrokenCrawler()) == (False, "")
+
+
+def test_section_collect_result_anomaly_defaults_and_unusable_count():
+    """SectionCollectResult 신규 필드는 기본값을 가지며 unusable_content_count 는 빈 본문+실패 문구 합이다."""
+    default_res = common.SectionCollectResult(
+        media="zdnet",
+        section="반도체",
+        section_en="semiconductor",
+        file_name="zdnet_semiconductor_articles.json",
+        file_path="/tmp/zdnet_semiconductor_articles.json",
+        article_count=5,
+        empty_content_count=1,
+    )
+    assert default_res.content_failure_count == 0
+    assert default_res.guard_blocked is False
+    assert default_res.list_anomaly == ""
+    assert default_res.unusable_content_count == 1
+
+    anomaly_res = common.SectionCollectResult(
+        media="thelec",
+        section="배터리",
+        section_en="battery",
+        file_name="thelec_battery_articles.json",
+        file_path="/tmp/thelec_battery_articles.json",
+        article_count=5,
+        empty_content_count=1,
+        content_failure_count=3,
+        guard_blocked=True,
+        list_anomaly=common.LIST_ANOMALY_FETCH_FAILED,
+    )
+    assert anomaly_res.content_failure_count == 3
+    assert anomaly_res.guard_blocked is True
+    assert anomaly_res.list_anomaly == "list_fetch_failed"
+    assert anomaly_res.unusable_content_count == 4
+    with pytest.raises(AttributeError):
+        anomaly_res.list_anomaly = ""

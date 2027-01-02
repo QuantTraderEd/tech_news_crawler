@@ -167,6 +167,13 @@ class ItemResult:
     file_path: str = ""
     stage: str = ""    # 실패 단계 ("crawl" | "upload" | "download" | "")
     error: str = ""
+    content_failure_count: int = 0
+    guard_blocked: bool = False
+    list_anomaly: str = ""
+
+    @property
+    def unusable_content_count(self) -> int:
+        return self.empty_content_count + self.content_failure_count
 
 
 @dataclass
@@ -531,6 +538,21 @@ def run_section_crawler(
     )
 
 
+def _extract_collect_anomalies(collect_result) -> tuple[int, bool, str]:
+    """SectionCollectResult(또는 테스트 대역 객체)에서 이상 계측 필드를 안전하게 추출합니다."""
+    raw_failure_count = getattr(collect_result, "content_failure_count", 0)
+    content_failure_count = (
+        raw_failure_count
+        if isinstance(raw_failure_count, int) and not isinstance(raw_failure_count, bool)
+        else 0
+    )
+    raw_guard_blocked = getattr(collect_result, "guard_blocked", False)
+    guard_blocked = raw_guard_blocked if isinstance(raw_guard_blocked, bool) else False
+    raw_list_anomaly = getattr(collect_result, "list_anomaly", "")
+    list_anomaly = raw_list_anomaly if isinstance(raw_list_anomaly, str) else ""
+    return content_failure_count, guard_blocked, list_anomaly
+
+
 def collect_and_upload_section(
     spec: SectionSpec,
     base_ymd: str,
@@ -557,6 +579,8 @@ def collect_and_upload_section(
             error=error,
         )
 
+    content_failure_count, guard_blocked, list_anomaly = _extract_collect_anomalies(collect_result)
+
     if upload_gcs:
         try:
             upload_ret = gcs_upload_json.upload_local_file_to_gcs(
@@ -580,6 +604,9 @@ def collect_and_upload_section(
                 file_path=collect_result.file_path,
                 stage="upload",
                 error=error,
+                content_failure_count=content_failure_count,
+                guard_blocked=guard_blocked,
+                list_anomaly=list_anomaly,
             )
 
     status = SAVED if collect_result.article_count > 0 else EMPTY
@@ -591,6 +618,9 @@ def collect_and_upload_section(
         article_count=collect_result.article_count,
         empty_content_count=collect_result.empty_content_count,
         file_path=collect_result.file_path,
+        content_failure_count=content_failure_count,
+        guard_blocked=guard_blocked,
+        list_anomaly=list_anomaly,
     )
 
 
@@ -678,6 +708,24 @@ def _run_summary_step(plan: ExecutionPlan, result: RunResult, work_dir: str) -> 
         logger.error(f"[요약 단계] {result.summary_error}")
 
 
+def _log_crawl_anomalies(result: RunResult) -> None:
+    """수집에 성공한 섹션 중 이상 신호가 있으면 Cloud Logging 검색용 [수집 이상] WARNING 로그를 남깁니다."""
+    if result.only_summary:
+        return
+    for item in result.succeeded_items:
+        if item.article_count == 0:
+            logger.warning(
+                f"[수집 이상] {item.section_key}: 기사 0건 (list_anomaly={item.list_anomaly or 'none'})"
+            )
+        elif item.article_count > 0 and (item.content_failure_count > 0 or item.guard_blocked or item.list_anomaly):
+            anomaly_part = f", list_anomaly={item.list_anomaly}" if item.list_anomaly else ""
+            logger.warning(
+                f"[수집 이상] {item.section_key}: 비정상 본문 {item.unusable_content_count}/{item.article_count}건 "
+                f"(빈 본문 {item.empty_content_count}, 실패 문구 {item.content_failure_count}, "
+                f"guard_blocked={item.guard_blocked}{anomaly_part})"
+            )
+
+
 # ============================================================
 # 오케스트레이션 진입점 (수동 / 배치)
 # ============================================================
@@ -720,6 +768,8 @@ def execute(
 
     elapsed_sec = round(time.monotonic() - started, 1)
     logger.info(result.summary_line())
+    if not plan.only_summary:
+        _log_crawl_anomalies(result)
     for failed_item in result.failures:
         logger.error(
             f"[섹션 실패 요약] {failed_item.section_key} (stage={failed_item.stage}): {failed_item.error}"

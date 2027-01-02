@@ -1024,3 +1024,111 @@ def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_li
     assert saved[1]["published_at"] == "2025-06-27T09:30:00+00:00"
     assert saved[1]["modified_at"] is None
     assert saved[1]["content"] == REQUEST_FAIL_TEXT
+
+
+# --- F1-2: ETNews 목록 이상 · 본문 실패 문구 · 연속 실패 차단 계측 ---
+
+def test_main_reports_list_fetch_failed_on_request_or_parse_failure(mock_get, crawler, tmp_path):
+    """1쪽 요청 실패 또는 파싱 예외 후 수집 기사가 0건이면 list_fetch_failed 를 반환한다."""
+    mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
+    res_req = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+    assert res_req.article_count == 0
+    assert res_req.list_anomaly == news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+
+    mock_get.side_effect = lambda url, **kwargs: make_response(BROKEN_PAGE)
+    res_parse = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+    assert res_parse.article_count == 0
+    assert res_parse.list_anomaly == news_crawler_common.LIST_ANOMALY_FETCH_FAILED
+
+
+def test_main_reports_list_container_missing_when_ul_missing(mock_get, crawler, tmp_path):
+    """1쪽에서 ul.news_list 를 찾지 못하고 수집 기사가 0건이면 list_container_missing 을 반환한다."""
+    mock_get.side_effect = lambda url, **kwargs: make_response(MISSING_LIST_HTML)
+
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
+    assert result.guard_blocked is False
+
+
+@pytest.mark.parametrize("first_page_outcome", [
+    requests.exceptions.ConnectionError("connection refused"),
+    MISSING_LIST_HTML,
+    BROKEN_PAGE,
+], ids=["request_fail", "container_missing", "parse_error"])
+def test_main_clears_list_anomaly_when_second_page_succeeds(mock_get, crawler, tmp_path, first_page_outcome):
+    """1쪽이 실패·누락돼도 2쪽에서 기사를 정상 수집하면 list_anomaly 는 빈 문자열을 유지한다."""
+    def fake_get(url, **kwargs):
+        if url == page_url(1):
+            if isinstance(first_page_outcome, Exception):
+                raise first_page_outcome
+            return make_response(first_page_outcome)
+        if url == page_url(2):
+            return make_response(list_page(list_item(101)))
+        if url == page_url(3):
+            return make_response(LAST_PAGE)
+        return make_response(ARTICLE_HTML)
+
+    mock_get.side_effect = fake_get
+
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+
+    assert result.article_count == 1
+    assert result.list_anomaly == ""
+
+
+def test_main_out_of_range_zero_articles_has_no_list_anomaly(mock_get, crawler, tmp_path):
+    """1쪽 ul.news_list 는 정상이지만 기간 내 기사가 0건이면 list_anomaly 는 빈 문자열이다."""
+    mock_get.return_value = make_response(list_page(list_item(101, OUT_OF_RANGE)))
+
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == ""
+
+
+def test_main_counts_content_not_found_as_content_failure(mock_get, crawler, crawler_log, tmp_path):
+    """div.article_body 미발견('Content not found.')은 empty_content_count 가 아니라 content_failure_count 로 집계된다."""
+    pages = {
+        page_url(1): list_page(list_item(101), list_item(102)),
+        page_url(2): LAST_PAGE,
+        SITE_URL + "101": ARTICLE_HTML,
+        SITE_URL + "102": "<html><body><div class='renamed_article_body'><p>본문</p></div></body></html>",
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+
+    assert result.article_count == 2
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 1
+    assert result.unusable_content_count == 1
+    assert result.guard_blocked is False
+    assert result.list_anomaly == ""
+    assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 2건, 본문 빈 기사 0건" in messages(
+        crawler_log, "INFO"
+    )
+
+
+def test_main_reports_guard_blocked_after_consecutive_detail_failures(mock_get, crawler, tmp_path):
+    """상세 요청 3연속 실패로 FailureGuard 가 차단되면 guard_blocked=True 와 content_failure_count 를 반환한다."""
+    first_page = list_page(list_item(101), list_item(102), list_item(103), list_item(104))
+
+    def fake_get(url, **kwargs):
+        if url == page_url(1):
+            return make_response(first_page)
+        if url == page_url(2):
+            return make_response(LAST_PAGE)
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    result = news_crawler_etnews.main(target_section="전자", base_ymd="20250628", data_dir=str(tmp_path))
+
+    assert result.article_count == 4
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 4
+    assert result.unusable_content_count == 4
+    assert result.guard_blocked is True
+    assert result.list_anomaly == ""

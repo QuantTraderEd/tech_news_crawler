@@ -18,7 +18,7 @@ from google.auth import exceptions as auth_exceptions
 from google.genai import types, errors
 from google.api_core import exceptions as api_exceptions
 
-from src.services import gemini_client, news_summarizer
+from src.services import gemini_client, news_summarizer, news_crawler_common
 from src.services.gemini_config import GeminiConfigError
 from src.services.news_crawler_zdnet import NewsCrawler_ZDNet
 from src.services.news_crawler_etnews import NewsCrawlerEtnews
@@ -1173,6 +1173,13 @@ BULLET_REFUSAL_SUMMARIES = [
 def test_has_usable_content_true(content):
     """본문이 있으면 True. 실패 문구가 본문의 일부이거나 콜론 없는 '네트워크 오류' 로 시작하는 기사는 정상이다."""
     assert news_summarizer.has_usable_content(content) is True
+
+
+def test_content_failure_symbols_reexported_from_news_crawler_common():
+    """본문 유효성 판정 상수·함수는 news_crawler_common 단일 원천에서 그대로 재노출된다."""
+    assert news_summarizer.CONTENT_FAILURE_TEXTS is news_crawler_common.CONTENT_FAILURE_TEXTS
+    assert news_summarizer.CONTENT_FAILURE_PREFIXES is news_crawler_common.CONTENT_FAILURE_PREFIXES
+    assert news_summarizer.has_usable_content is news_crawler_common.has_usable_content
 
 
 @pytest.mark.parametrize("content", [

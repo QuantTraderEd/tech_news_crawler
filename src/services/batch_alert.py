@@ -8,6 +8,7 @@ tech_news_summary_mcp/src/services/batch_alert.py 의 검증된 설계(세대 �
 알림 종류 (정상 완료 시 무알림):
   - failed       : 치명 예외, 설정/인자 오류, 전 섹션 실패, 요약 단계 중단·업로드 실패 (동일 서명 연속 실패 시 최초 1회)
   - partial      : 일부 섹션 수집·업로드·다운로드 실패했으나 나머지 섹션 요약까지 완료 (매 실행 알림 + 연속 실패 횟수)
+  - crawl_warn   : 예외 없이 완료된 섹션에서 기사 0건, 비정상 본문(빈 본문 + 실패 문구) 급증 또는 연속 실패 차단 감지
   - summary_warn : 배치는 완료되었으나 Gemini 요약 실패 건수 > 0 (실패 건수/시도 수 + 실패 기사 URL 일부)
   - abnormal_end : 이전 실행의 잠금을 이어받음 (45분 경과 또는 동일 실행 재시도 비정상 종료)
   - recovered    : 이전 상태가 failed 또는 partial 이었던 뒤 첫 정상 완료
@@ -21,6 +22,7 @@ import os
 import re
 import sys
 import json
+import math
 import time
 import logging
 import datetime as dt
@@ -45,6 +47,24 @@ logger.addHandler(stream_log)
 kst_timezone = pytz.timezone("Asia/Seoul")
 
 WEBHOOK_ENV = "MATTERMOST_WEBHOOK_URL"
+
+# 크롤러 구조 변경·품질 이상 판정 튜닝 환경 변수 및 기본값
+ENV_ZERO_ARTICLE_STREAK = "CRAWLER_ZERO_ARTICLE_STREAK"
+ENV_UNUSABLE_CONTENT_RATIO = "CRAWLER_UNUSABLE_CONTENT_RATIO"
+ENV_UNUSABLE_MIN_ARTICLES = "CRAWLER_UNUSABLE_MIN_ARTICLES"
+ENV_UNUSABLE_MIN_COUNT = "CRAWLER_UNUSABLE_MIN_COUNT"
+
+DEFAULT_ZERO_ARTICLE_STREAK = 1
+DEFAULT_UNUSABLE_CONTENT_RATIO = 0.30
+DEFAULT_UNUSABLE_MIN_ARTICLES = 3
+DEFAULT_UNUSABLE_MIN_COUNT = 2
+
+_LIST_ANOMALY_LABELS = {
+    "list_fetch_failed": "목록 1쪽 요청 실패",
+    "list_container_missing": "목록 컨테이너 미발견 — HTML 구조 변경 의심",
+    "section_mismatch": "요청 섹션 불일치 — 리다이렉트·섹션 코드 확인",
+    "": "기간 내 일치 기사 없음 — 날짜 파싱 변경 또는 휴일 확인",
+}
 
 # 상태 파일: batch_state/ 아래에 두어 하류 tech_news_search (news_data/ 전용)와 완전 격리한다.
 STATE_BUCKET = "gcs-private-pjt-data"
@@ -89,6 +109,120 @@ class StateConflict(Exception):
 
 
 # ============================================================
+# 크롤러 구조 변경·품질 이상 임계치 설정
+# ============================================================
+
+@dataclass(frozen=True)
+class CrawlAnomalyConfig:
+    """크롤러 구조 변경·품질 이상 판정 임계치 설정."""
+
+    zero_article_streak: int = DEFAULT_ZERO_ARTICLE_STREAK
+    unusable_content_ratio: float = DEFAULT_UNUSABLE_CONTENT_RATIO
+    unusable_min_articles: int = DEFAULT_UNUSABLE_MIN_ARTICLES
+    unusable_min_count: int = DEFAULT_UNUSABLE_MIN_COUNT
+
+
+def _parse_env_int(
+    env,
+    name: str,
+    default: int,
+    *,
+    min_value: int,
+    log: logging.Logger,
+) -> int:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except ValueError:
+        log.warning(f"[수집 알림] 환경 변수 {name}='{text}' 를 정수로 읽을 수 없어 기본값({default})을 사용합니다.")
+        return default
+    if value < min_value:
+        log.warning(
+            f"[수집 알림] 환경 변수 {name}='{text}' 는 {min_value} 이상의 정수여야 해 기본값({default})을 사용합니다."
+        )
+        return default
+    return value
+
+
+def _parse_env_ratio(
+    env,
+    name: str,
+    default: float,
+    *,
+    log: logging.Logger,
+) -> float:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip()
+    try:
+        value = float(text)
+    except ValueError:
+        log.warning(f"[수집 알림] 환경 변수 {name}='{text}' 를 숫자로 읽을 수 없어 기본값({default})을 사용합니다.")
+        return default
+    if not math.isfinite(value):
+        log.warning(
+            f"[수집 알림] 환경 변수 {name}='{text}' 가 유한한 숫자가 아니어서 기본값({default})을 사용합니다."
+        )
+        return default
+    if value < 0.0 or value > 1.0:
+        log.warning(
+            f"[수집 알림] 환경 변수 {name}='{text}' 는 0.0~1.0 범위여야 해 기본값({default})을 사용합니다."
+        )
+        return default
+    return 0.0 if value == 0.0 else value
+
+
+def load_crawl_anomaly_config(
+    env=None,
+    *,
+    base: CrawlAnomalyConfig | None = None,
+    log: logging.Logger | None = None,
+) -> CrawlAnomalyConfig:
+    """선택적 CRAWLER_* 환경 변수를 읽어 CrawlAnomalyConfig 를 생성합니다. 잘못된 값은 WARNING 후 기본값 폴백."""
+    active_env = os.environ if env is None else env
+    active_log = log if log is not None else logger
+    defaults = base if base is not None else CrawlAnomalyConfig()
+
+    zero_article_streak = _parse_env_int(
+        active_env,
+        ENV_ZERO_ARTICLE_STREAK,
+        defaults.zero_article_streak,
+        min_value=0,
+        log=active_log,
+    )
+    unusable_content_ratio = _parse_env_ratio(
+        active_env,
+        ENV_UNUSABLE_CONTENT_RATIO,
+        defaults.unusable_content_ratio,
+        log=active_log,
+    )
+    unusable_min_articles = _parse_env_int(
+        active_env,
+        ENV_UNUSABLE_MIN_ARTICLES,
+        defaults.unusable_min_articles,
+        min_value=1,
+        log=active_log,
+    )
+    unusable_min_count = _parse_env_int(
+        active_env,
+        ENV_UNUSABLE_MIN_COUNT,
+        defaults.unusable_min_count,
+        min_value=1,
+        log=active_log,
+    )
+    return CrawlAnomalyConfig(
+        zero_article_streak=zero_article_streak,
+        unusable_content_ratio=unusable_content_ratio,
+        unusable_min_articles=unusable_min_articles,
+        unusable_min_count=unusable_min_count,
+    )
+
+
+# ============================================================
 # 배치 결과 정규화 및 시크릿 스크러빙
 # ============================================================
 
@@ -99,6 +233,60 @@ class SectionFailureInfo:
     section_key: str
     stage: str
     error: str
+
+
+@dataclass(frozen=True)
+class SectionCollectStats:
+    """알림 이상 판정용으로 정규화된 단일 성공 섹션 수집 통계."""
+
+    section_key: str
+    article_count: int
+    empty_content_count: int = 0
+    content_failure_count: int = 0
+    guard_blocked: bool = False
+    list_anomaly: str = ""
+
+    @property
+    def unusable_content_count(self) -> int:
+        return self.empty_content_count + self.content_failure_count
+
+
+@dataclass(frozen=True)
+class ZeroArticleAnomaly:
+    """기사 0건 이상 판정 결과."""
+
+    section_key: str
+    streak: int
+    list_anomaly: str = ""
+
+
+@dataclass(frozen=True)
+class ContentAnomaly:
+    """비정상 본문 급증 또는 연속 실패 차단 판정 결과."""
+
+    section_key: str
+    article_count: int
+    empty_content_count: int
+    content_failure_count: int
+    guard_blocked: bool
+    unusable_ratio: float
+
+    @property
+    def unusable_content_count(self) -> int:
+        return self.empty_content_count + self.content_failure_count
+
+
+@dataclass(frozen=True)
+class CrawlAnomalyReport:
+    """1회 실행의 크롤러 구조 변경·품질 이상 판정 결과와 갱신된 0건 연속 카운터."""
+
+    zero_articles: tuple[ZeroArticleAnomaly, ...]
+    content_anomalies: tuple[ContentAnomaly, ...]
+    next_zero_streaks: dict[str, int]
+
+    @property
+    def has_anomalies(self) -> bool:
+        return bool(self.zero_articles or self.content_anomalies)
 
 
 @dataclass(frozen=True)
@@ -126,6 +314,13 @@ class NewsBatchRun:
     summary_abort_reason_code: str = ""
     summary_abort_reason: str = ""
     error: str = ""
+    section_stats: tuple[SectionCollectStats, ...] = ()
+
+
+def _safe_nonneg_int(value) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -254,6 +449,31 @@ def describe_run(
         for item in raw_failures
     )
 
+    only_summary = bool(getattr(result, "only_summary", False)) if result is not None else False
+    if result is not None and not only_summary:
+        section_stats = tuple(
+            SectionCollectStats(
+                section_key=_clean(item.section_key, 80, webhook_url),
+                article_count=_safe_nonneg_int(getattr(item, "article_count", 0)),
+                empty_content_count=_safe_nonneg_int(getattr(item, "empty_content_count", 0)),
+                content_failure_count=_safe_nonneg_int(getattr(item, "content_failure_count", 0)),
+                guard_blocked=(
+                    getattr(item, "guard_blocked", False)
+                    if isinstance(getattr(item, "guard_blocked", False), bool)
+                    else False
+                ),
+                list_anomaly=(
+                    _clean(getattr(item, "list_anomaly", ""), 60, webhook_url)
+                    if isinstance(getattr(item, "list_anomaly", ""), str)
+                    else ""
+                ),
+            )
+            for item in raw_succeeded
+            if getattr(item, "status", None) != OUTCOME_FAILED
+        )
+    else:
+        section_stats = ()
+
     counts = getattr(summary_result, "counts", None) if summary_result is not None else None
     s_summarized = int(counts.get("summarized", 0)) if counts is not None else 0
     s_reused = int(counts.get("reused", 0)) if counts is not None else 0
@@ -273,7 +493,7 @@ def describe_run(
         outcome=outcome,
         date=_clean(getattr(result, "date", ""), 20, webhook_url) if result is not None else "",
         attempt=attempt,
-        only_summary=bool(getattr(result, "only_summary", False)) if result is not None else False,
+        only_summary=only_summary,
         total_sections=len(getattr(result, "items", []) or []) if result is not None else 0,
         succeeded_sections=len(raw_succeeded),
         total_articles=int(getattr(result, "total_articles", 0)) if result is not None else 0,
@@ -289,6 +509,7 @@ def describe_run(
         summary_abort_reason_code=summary_abort_reason_code,
         summary_abort_reason=summary_abort_reason,
         error=_clean(reason_source, MAX_REASON_CHARS, webhook_url),
+        section_stats=section_stats,
     )
 
 
@@ -408,6 +629,31 @@ def _partial_text(run: NewsBatchRun, section_streaks: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
+def _crawl_warn_text(run: NewsBatchRun, report: CrawlAnomalyReport) -> str:
+    lines = [f"#### [수집 경고] 테크 뉴스 크롤러 구조 변경·품질 이상 감지 ({_kst(run.started_at)})"]
+    if report.zero_articles:
+        lines.append(f"- 기사 0건 섹션 ({len(report.zero_articles)}개):")
+        for item in report.zero_articles[:MAX_LISTED_SECTIONS]:
+            label = _LIST_ANOMALY_LABELS.get(item.list_anomaly, item.list_anomaly or _LIST_ANOMALY_LABELS[""])
+            streak_prefix = f"{item.streak}회 연속, " if item.streak >= 2 else ""
+            lines.append(f"  - {_code(item.section_key)}: 기사 0건 ({streak_prefix}{label})")
+        if len(report.zero_articles) > MAX_LISTED_SECTIONS:
+            lines.append(f"  - 그 밖 {len(report.zero_articles) - MAX_LISTED_SECTIONS}개 섹션")
+    if report.content_anomalies:
+        lines.append(f"- 본문 이상 섹션 ({len(report.content_anomalies)}개):")
+        for item in report.content_anomalies[:MAX_LISTED_SECTIONS]:
+            guard_part = ", 연속 실패 차단 발동" if item.guard_blocked else ""
+            lines.append(
+                f"  - {_code(item.section_key)}: 비정상 본문 {item.unusable_content_count}/{item.article_count}건 "
+                f"({item.unusable_ratio * 100:.1f}% — 빈 본문 {item.empty_content_count}건, "
+                f"수집 실패 문구 {item.content_failure_count}건{guard_part})"
+            )
+        if len(report.content_anomalies) > MAX_LISTED_SECTIONS:
+            lines.append(f"  - 그 밖 {len(report.content_anomalies) - MAX_LISTED_SECTIONS}개 섹션")
+    lines.append(_run_line(run))
+    return "\n".join(lines)
+
+
 def _summary_warn_text(run: NewsBatchRun) -> str:
     lines = [f"#### [요약 경고] 테크 뉴스 요약 일부 실패 ({_kst(run.started_at)})"]
     lines.append(
@@ -457,7 +703,7 @@ def _enabled_text(run: NewsBatchRun) -> str:
     return "\n".join(
         [
             f"#### [알림 시작] 테크 뉴스 크롤러 배치 알림이 켜졌습니다 ({_kst(run.started_at)})",
-            "- 정기 배치에서 섹션 수집·업로드 실패, 요약 실패, 배치 중단 또는 복구가 발생하면 이 채널로 알립니다.",
+            "- 정기 배치에서 섹션 수집·업로드 실패, 기사 0건·본문 이상, 요약 실패, 배치 중단 또는 복구가 발생하면 이 채널로 알립니다.",
             "- Mattermost 서버가 꺼진 시간의 알림은 GCS 상태 파일에 보관했다가 다음 배치에서 재전송합니다.",
         ]
     )
@@ -474,6 +720,76 @@ def empty_state() -> dict:
 
 def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _normalize_zero_streaks(raw) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and key and _is_count(value)
+    }
+
+
+def evaluate_crawl_anomalies(
+    section_stats: tuple[SectionCollectStats, ...] | list[SectionCollectStats],
+    prev_zero_streaks: dict | None = None,
+    config: CrawlAnomalyConfig | None = None,
+) -> CrawlAnomalyReport:
+    """
+    성공 섹션 수집 통계와 이전 0건 연속 횟수를 바탕으로 구조 변경·품질 이상을 판정합니다.
+    이번 실행 대상에 없는 섹션의 기존 0건 연속 카운터는 보존합니다.
+    """
+    active_config = config if config is not None else CrawlAnomalyConfig()
+    next_zero = _normalize_zero_streaks(prev_zero_streaks)
+    zero_anomalies: list[ZeroArticleAnomaly] = []
+    content_anomalies: list[ContentAnomaly] = []
+
+    for stat in section_stats:
+        if stat.article_count <= 0:
+            streak = next_zero.get(stat.section_key, 0) + 1
+            next_zero[stat.section_key] = streak
+            if active_config.zero_article_streak >= 1 and streak >= active_config.zero_article_streak:
+                zero_anomalies.append(
+                    ZeroArticleAnomaly(
+                        section_key=stat.section_key,
+                        streak=streak,
+                        list_anomaly=stat.list_anomaly,
+                    )
+                )
+            continue
+
+        next_zero.pop(stat.section_key, None)
+        unusable = stat.unusable_content_count
+        ratio = unusable / stat.article_count
+        ratio_triggered = False
+        if active_config.unusable_content_ratio > 0.0:
+            cond_a = (
+                stat.article_count >= active_config.unusable_min_articles
+                and unusable >= active_config.unusable_min_count
+                and ratio >= active_config.unusable_content_ratio
+            )
+            cond_b = stat.content_failure_count == stat.article_count
+            ratio_triggered = cond_a or cond_b
+
+        if ratio_triggered or stat.guard_blocked:
+            content_anomalies.append(
+                ContentAnomaly(
+                    section_key=stat.section_key,
+                    article_count=stat.article_count,
+                    empty_content_count=stat.empty_content_count,
+                    content_failure_count=stat.content_failure_count,
+                    guard_blocked=stat.guard_blocked,
+                    unusable_ratio=ratio,
+                )
+            )
+
+    return CrawlAnomalyReport(
+        zero_articles=tuple(zero_anomalies),
+        content_anomalies=tuple(content_anomalies),
+        next_zero_streaks=next_zero,
+    )
 
 
 def _valid_last_run(state: dict) -> dict | None:
@@ -520,6 +836,7 @@ def record_run(
     taken_over=None,
     first_run: bool = False,
     webhook_url: str = "",
+    anomaly_config: CrawlAnomalyConfig | None = None,
 ) -> tuple[dict, list[dict]]:
     """
     이전 실행 상태와 비교해 새 last_run 레코드와 이번에 생성할 알림 목록을 반환합니다 (state 는 변경하지 않음).
@@ -554,6 +871,10 @@ def record_run(
         prev = last_streaks.get(key)
         section_streaks[key] = prev + 1 if _is_count(prev) else 1
 
+    active_anomaly_config = anomaly_config if anomaly_config is not None else load_crawl_anomaly_config()
+    prev_zero_streaks = last.get("zero_article_streaks") if last else None
+    anomaly_report = evaluate_crawl_anomalies(run.section_stats, prev_zero_streaks, active_anomaly_config)
+
     texts: list[tuple[str, str]] = []
     if first_run:
         texts.append(("enabled", _enabled_text(run)))
@@ -568,6 +889,9 @@ def record_run(
         same_failure = last is not None and last_status == OUTCOME_FAILED and last["signature"] == signature
         if not same_failure:
             texts.append((OUTCOME_FAILED, _failed_text(run)))
+
+    if anomaly_report.has_anomalies:
+        texts.append(("crawl_warn", _crawl_warn_text(run, anomaly_report)))
 
     # 요약 조기 중단 시에는 [실패] 요약 조기 중단 알림에 실패 건수·URL 이 이미 포함되므로
     # 별도 summary_warn 을 중복 발행하지 않는다 (결정 1 중복 억제 일관성 유지).
@@ -591,6 +915,7 @@ def record_run(
         "signature": signature,
         "failed_sections": failed_keys,
         "section_streaks": section_streaks,
+        "zero_article_streaks": anomaly_report.next_zero_streaks,
         "streak": streak,
         "since": since,
     }
@@ -779,6 +1104,14 @@ def _usable_state(state: dict) -> dict:
     }
 
 
+def _normalize_last_run_for_compare(record: dict) -> dict:
+    normalized = dict(record)
+    normalized["started_at"] = None
+    normalized["run_id"] = None
+    normalized.setdefault("zero_article_streaks", {})
+    return normalized
+
+
 def _is_changed(before: dict, after: dict) -> bool:
     """연속 정상 실행에서 시작 시각·실행 ID 만 달라진 경우에는 불필요한 GCS 쓰기를 생략합니다."""
     if before.get("pending") != after["pending"]:
@@ -787,8 +1120,7 @@ def _is_changed(before: dict, after: dict) -> bool:
     entry = after["last_run"]
     if not isinstance(last, dict):
         return True
-    ignore = {"started_at": None, "run_id": None}
-    return {**last, **ignore} != {**entry, **ignore}
+    return _normalize_last_run_for_compare(last) != _normalize_last_run_for_compare(entry)
 
 
 def _merge(latest: dict, entry: dict, sent_ids: set[str], unsent: list[dict], now: dt.datetime) -> dict:
@@ -836,6 +1168,7 @@ def _finish(
     *,
     taken_over=None,
     webhook_url: str = "",
+    anomaly_config: CrawlAnomalyConfig | None = None,
 ) -> FinishResult:
     started = clock()
 
@@ -862,6 +1195,7 @@ def _finish(
         taken_over=taken_over,
         first_run=generation == 0,
         webhook_url=webhook_url,
+        anomaly_config=anomaly_config,
     )
     pending = prune(state["pending"] + notices, now)
     dropped = len(state["pending"]) + len(notices) - len(pending)
@@ -905,12 +1239,14 @@ def finish_batch_run(
     clock=time.monotonic,
     taken_over=None,
     webhook_url: str = "",
+    anomaly_config: CrawlAnomalyConfig | None = None,
 ) -> FinishResult:
     """
     배치 종료 시 알림을 생성·정리·전송·저장합니다. 어떤 예외도 밖으로 올리지 않습니다.
     """
     active_now = now if now is not None else _utc_now()
     try:
+        active_anomaly_config = anomaly_config if anomaly_config is not None else load_crawl_anomaly_config()
         result = _finish(
             store,
             run,
@@ -919,6 +1255,7 @@ def finish_batch_run(
             clock,
             taken_over=taken_over,
             webhook_url=webhook_url,
+            anomaly_config=active_anomaly_config,
         )
     except (Exception, SystemExit) as exc:
         logger.warning(f"[수집 알림] 처리 실패 ({type(exc).__name__})")
@@ -961,6 +1298,7 @@ def notify_batch_run(
     send=None,
     now=None,
     clock=time.monotonic,
+    anomaly_config: CrawlAnomalyConfig | None = None,
 ) -> FinishResult | None:
     """
     news_crawler_run.py 배치 종료 시 호출하는 최상위 알림 진입점.
@@ -974,6 +1312,9 @@ def notify_batch_run(
     active_send = send if send is not None else make_sender(webhook_url)
     active_store = store if store is not None else AlertStateStore(bucket=bucket)
     active_now = now() if callable(now) else (now if now is not None else _utc_now())
+    active_anomaly_config = (
+        anomaly_config if anomaly_config is not None else load_crawl_anomaly_config(active_env)
+    )
 
     run = describe_run(
         run_id,
@@ -990,4 +1331,5 @@ def notify_batch_run(
         clock=clock,
         taken_over=taken_over,
         webhook_url=webhook_url,
+        anomaly_config=active_anomaly_config,
     )
