@@ -20,7 +20,7 @@
    - 중단 시에도 남은 섹션의 기존 재사용 요약은 계속 보존하고, 유효 요약이 1건 이상이면 원자적으로 저장·업로드한 뒤 종료 코드 `1` 과 Mattermost 요약 중단 알림을 보냅니다.
    - `(date, url)` 내림차순으로 정렬하고 6개 키(`title`, `date`, `published_at`, `modified_at`, `url`, `summary`) 스키마로 원자적 저장·업로드합니다(기존 요약 재사용 시에도 최신 기사의 `published_at`·`modified_at` 반영, 과거 스키마 입력은 `null` 호환).
    - 대상 섹션이 모두 실패하거나 기사 파일이 전량 누락되거나 중단 시 유효 요약이 0건이면 기존 `summarized_news.json` 을 덮어쓰지 않고 실패 처리합니다.
-5. **Mattermost 운영 알림 (배치 모드)**: `MATTERMOST_WEBHOOK_URL` 이 설정되어 있으면 실패·부분 실패·요약 실패 경고·비정상 종료·복구·초기 활성화 알림을 전송합니다. VM 미가동 시간의 미전송 알림은 `batch_state/tech_news_crawler.json` 에 최대 50건·7일간 보관했다가 다음 실행에서 재전송합니다.
+5. **Mattermost 운영 알림 (배치 모드)**: `MATTERMOST_WEBHOOK_URL` 이 설정되어 있으면 실패·부분 실패·수집 경고(`crawl_warn`)·요약 실패 경고·비정상 종료·복구·초기 활성화 알림을 전송합니다. 예외 없이 완료된 섹션에서도 섹션 기사 0건, 비정상 본문(빈 본문 + 수집 실패 문구) 비율 급증·소표본 전원 실패 문구, 연속 실패 차단 발동 같은 크롤러 구조 변경·품질 이상이 감지되면 종료 코드 `0` 을 유지한 채 `[수집 경고]` 알림을 보냅니다. VM 미가동 시간의 미전송 알림은 `batch_state/tech_news_crawler.json` 에 최대 50건·7일간 보관했다가 다음 실행에서 재전송합니다.
 
 ## 하류(`tech_news_search`) 데이터 계약
 
@@ -51,6 +51,7 @@ python3.14 -m venv .venv
 | Gemini API 키 | `GEMINI_API_KEY` | 프로젝트 루트 `config.json` 의 `"GEMINI_API_KEY"` | 최초 Gemini 호출 시 지연 로드 |
 | Mattermost 웹훅 | `MATTERMOST_WEBHOOK_URL` | 없음 (미설정 시 무동작) | 배치 모드 전용 |
 | Gemini 실행 예산/타임아웃 (선택) | `GEMINI_RUN_BUDGET_SEC` (`900`, `0`=무제한), `GEMINI_CALL_TIMEOUT_SEC` (`180`), `GEMINI_REQUEST_TIMEOUT_SEC` (`120`), `GEMINI_MAX_RETRY_DELAY_SEC` (`65`), `GEMINI_CONSECUTIVE_FAILURE_LIMIT` (`5`) | 기본값 자동 적용 | 긴급 운영 튜닝용 선택 변수 |
+| 크롤러 이상 경고 임계치 (선택) | `CRAWLER_ZERO_ARTICLE_STREAK` (`1`, `0`=비활성화), `CRAWLER_UNUSABLE_CONTENT_RATIO` (`0.30`, `0`=비활성화), `CRAWLER_UNUSABLE_MIN_ARTICLES` (`3`), `CRAWLER_UNUSABLE_MIN_COUNT` (`2`) | 기본값 자동 적용 | 배치 모드 `[수집 경고]` 튜닝용 선택 변수 |
 
 `config.json` 과 `.env` 는 저장소·컨테이너 이미지·로그에 절대 포함하지 않습니다.
 
@@ -146,7 +147,7 @@ tech_news_crawler/
 ├── scripts/
 │   └── run_news_batch.sh            # 로컬 실행 래퍼 스크립트
 ├── src/services/
-│   ├── news_crawler_common.py       # 데스크톱 UA, HTTP 재시도, 원자적 JSON 저장, 시각 추출·정규화, 연속 실패 차단, 집계 로그
+│   ├── news_crawler_common.py       # 데스크톱 UA, HTTP 재시도, 원자적 JSON 저장, 시각 추출·정규화, 본문 유효성·이상 계측, 연속 실패 차단, 집계 로그
 │   ├── news_crawler_zdnet.py        # ZDNet Korea 4개 섹션 크롤러
 │   ├── news_crawler_thelec.py       # 디일렉 3개 섹션 크롤러
 │   ├── news_crawler_etnews.py       # ETNews 3개 섹션 크롤러
@@ -156,7 +157,7 @@ tech_news_crawler/
 │   ├── gcs_upload_json.py           # GCS 업로드 및 generation 조건부 쓰기
 │   ├── gcs_download_json.py         # GCS 다운로드·generation 읽기·기사 일괄 다운로드
 │   ├── run_lock.py                  # GCS 실행 잠금 (batch_state/tech_news_crawler.lock)
-│   └── batch_alert.py               # Mattermost 알림·오프라인 보관 (batch_state/tech_news_crawler.json)
+│   └── batch_alert.py               # Mattermost 알림·크롤러 이상 판정·오프라인 보관 (batch_state/tech_news_crawler.json)
 └── tests/                           # 단위·통합 테스트 (conftest.py 가 네트워크·GCS·data/ 쓰기 자동 차단)
 ```
 
