@@ -65,7 +65,7 @@ os.environ.pop("CRAWLER_UNUSABLE_CONTENT_RATIO", None)
 os.environ.pop("CRAWLER_UNUSABLE_MIN_ARTICLES", None)
 os.environ.pop("CRAWLER_UNUSABLE_MIN_COUNT", None)
 
-# 개발 VM 에서 테스트를 돌리면 ZDNet·ETNews 크롤러의 요청 대기(news_crawler_common.request_delay_enabled 자동 판정)가
+# 개발 VM 에서 테스트를 돌리면 ZDNet·디일렉·ETNews 크롤러의 요청 대기(news_crawler_common.request_delay_enabled 자동 판정)가
 # 켜져 요청마다 3~5초를 쉬게 되므로, 테스트 프로세스에서는 꺼 둔다.
 os.environ["NEWS_CRAWLER_REQUEST_DELAY"] = "off"
 

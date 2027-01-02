@@ -1,16 +1,16 @@
 # tech_news_crawler
 
-국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 10개 섹션의 기사를 UTC 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
+국내 테크 뉴스 3개 매체(ZDNet Korea, 디일렉, ETNews) 12개 섹션의 기사를 UTC 기준으로 수집하고, Gemini(`gemini-3.5-flash-lite`)로 증분 요약해 GCS(`gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/`)에 적재하는 **Cloud Run Job** 배치 파이프라인입니다.
 
-적재된 11개 JSON 산출물은 하류 검색·RAG 서비스(`tech_news_search`)가 매일 19:00 KST에 동기화합니다.
+적재된 13개 JSON 산출물은 하류 검색·RAG 서비스(`tech_news_search`)가 매일 19:00 KST에 동기화합니다.
 
 ## 동작 개요
 
 1. **실행 잠금 획득 (배치 모드)**: `batch_state/tech_news_crawler.lock` 을 세대 조건부 쓰기로 획득합니다. 다른 실행이 만료(45분) 전 잠금을 쥐고 있으면 수집 없이 종료 코드 `0` 으로 끝납니다.
 2. **작업 폴더 격리**: 배치 모드는 임시 폴더(`tempfile.TemporaryDirectory`)를 사용하고 종료 시 자동 삭제합니다. 로컬 수동 실행은 기본 `data/` 폴더를 사용합니다.
-3. **3개 매체 10개 섹션 순차 수집 및 GCS 업로드**:
+3. **3개 매체 12개 섹션 순차 수집 및 GCS 업로드**:
    - ZDNet(4): `반도체`, `자동차`, `배터리`, `컴퓨팅` (달력 3일)
-   - 디일렉(3): `반도체`, `배터리`, `방산에너지` (달력 3일)
+   - 디일렉(5): `반도체`, `배터리`, `방산에너지`, `소재장비`, `디스플레이` (달력 3일)
    - ETNews(3): `전자`, `SW`, `IT` (달력 2일)
    - 각 기사 상세 페이지 1회 요청에서 본문과 함께 작성 시각(`published_at`)·수정 시각(`modified_at`, ISO-8601 UTC 초 단위 `+00:00`)을 JSON-LD(`NewsArticle`) → `<meta>` → DOM → 목록 시각 순으로 추출해 UTC 기준 게시 일자(`published_date`, `YYYY-MM-DD`)와 함께 저장합니다.
    - 섹션별 부분 실패를 격리해 1개 섹션이 실패해도 나머지 섹션 수집·업로드·요약을 끝까지 수행한 뒤 종료 코드 `1` 로 알립니다.
@@ -25,9 +25,9 @@
 ## 하류(`tech_news_search`) 데이터 계약
 
 - **GCS 경로**: `gs://gcs-private-pjt-data/news_data/{YYYYMMDD}/` (UTC 기준 일자)
-- **산출 파일 11개**:
+- **산출 파일 13개**:
   - `zdnet_{semiconductor,automotive,battery,computing}_articles.json`
-  - `thelec_{semiconductor,battery,defense_energy}_articles.json`
+  - `thelec_{semiconductor,battery,defense_energy,materials_equipment,display}_articles.json`
   - `etnews_{electronics,software,it}_articles.json`
   - `summarized_news.json`
 - **JSON 스키마**:
@@ -60,7 +60,7 @@ python3.14 -m venv .venv
 ### 로컬 수동 실행
 
 ```bash
-# UTC 오늘 10개 섹션 수집·업로드·요약
+# UTC 오늘 12개 섹션 수집·업로드·요약
 .venv/bin/python news_crawler_run.py
 # 또는 래퍼 스크립트 사용
 ./scripts/run_news_batch.sh
@@ -85,7 +85,7 @@ python3.14 -m venv .venv
 | --- | --- | --- |
 | `--date`, `-d`, 위치 인자 | UTC 오늘 (`YYYYMMDD`) | 수집·요약 기준 일자 |
 | `--media MEDIA [...]` | 전체 (`zdnet`, `thelec`, `etnews`) | 지정한 매체만 처리 |
-| `--sections SECTION [...]` | 전체 10개 섹션 | 지정한 섹션 키만 처리 (예: `zdnet_semiconductor thelec_battery`) |
+| `--sections SECTION [...]` | 전체 12개 섹션 | 지정한 섹션 키만 처리 (예: `zdnet_semiconductor thelec_battery`) |
 | `--upload-gcs` / `--no-upload-gcs` | `--upload-gcs` | 수집 JSON 및 `summarized_news.json` 의 GCS 업로드 여부 |
 | `--summary` / `--no-summary` | `--summary` | 뉴스 요약 단계 실행 여부 |
 | `--only-summary` | `False` | 크롤링을 건너뛰고 요약만 실행 (배치 모드는 GCS 자동 다운로드) |
@@ -149,9 +149,9 @@ tech_news_crawler/
 ├── src/services/
 │   ├── news_crawler_common.py       # 데스크톱 UA, HTTP 재시도, 원자적 JSON 저장, 시각 추출·정규화, 본문 유효성·이상 계측, 연속 실패 차단, 집계 로그
 │   ├── news_crawler_zdnet.py        # ZDNet Korea 4개 섹션 크롤러
-│   ├── news_crawler_thelec.py       # 디일렉 3개 섹션 크롤러
+│   ├── news_crawler_thelec.py       # 디일렉 5개 섹션 크롤러
 │   ├── news_crawler_etnews.py       # ETNews 3개 섹션 크롤러
-│   ├── news_summarizer.py           # 10개 섹션 Gemini 증분 요약기 (재사용 보존·중단 보호)
+│   ├── news_summarizer.py           # 12개 섹션 Gemini 증분 요약기 (재사용 보존·중단 보호)
 │   ├── gemini_client.py             # 통합 GeminiClient (429 RetryInfo·시간 한도·Circuit Breaker)
 │   ├── gemini_config.py             # GEMINI_API_KEY 환경 변수 우선 + config.json 폴백 로더
 │   ├── gcs_upload_json.py           # GCS 업로드 및 generation 조건부 쓰기

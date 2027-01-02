@@ -4,7 +4,7 @@ import json
 import runpy
 import logging
 import datetime as dt
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytz
 import pytest
@@ -58,7 +58,7 @@ def mock_get(mocker):
 @pytest.fixture(autouse=True)
 def mock_sleep(mocker):
     """재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
-    return mocker.patch('src.services.news_crawler_common.time.sleep')
+    return mocker.patch('src.services.news_crawler_thelec.time.sleep')
 
 @pytest.fixture
 def crawler_log(caplog):
@@ -644,6 +644,48 @@ def test_main_defense_energy_section(mocker, mock_get, mock_user_agent):
     assert result.section_en == "defense_energy"
     assert result.article_count == 1
 
+def test_main_materials_equipment_section(mocker, mock_get, mock_user_agent):
+    """소재장비 섹션은 S1N3 목록을 읽어 thelec_materials_equipment_articles.json 에 쓴다."""
+    mock_write_json = mocker.patch('src.services.news_crawler_common.write_json_atomic')
+    title = "소재장비 < 기사목록 - 디일렉(THE ELEC)"
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101), title=title)),
+        make_response(list_page(list_item(102, OUT_OF_RANGE), title=title)),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    result = thelec_main(target_section="소재장비", base_ymd="20261224")
+
+    list_url = "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N3&view_type=sm"
+    assert requested_urls(mock_get) == [list_url + "&page=1", list_url + "&page=2", ARTICLE_URL + "101"]
+    expected_path = os.path.join(pjt_home_path, 'data', 'thelec_materials_equipment_articles.json')
+    assert mock_write_json.call_args.args[0] == expected_path
+    assert idxnos(mock_write_json.call_args.args[1]) == [101]
+    assert result.section_en == "materials_equipment"
+    assert result.file_name == "thelec_materials_equipment_articles.json"
+    assert result.article_count == 1
+
+def test_main_display_section(mocker, mock_get, mock_user_agent):
+    """디스플레이 섹션은 S1N4 목록을 읽어 thelec_display_articles.json 에 쓴다."""
+    mock_write_json = mocker.patch('src.services.news_crawler_common.write_json_atomic')
+    title = "디스플레이 < 기사목록 - 디일렉(THE ELEC)"
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101), title=title)),
+        make_response(list_page(list_item(102, OUT_OF_RANGE), title=title)),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    result = thelec_main(target_section="디스플레이", base_ymd="20261224")
+
+    list_url = "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N4&view_type=sm"
+    assert requested_urls(mock_get) == [list_url + "&page=1", list_url + "&page=2", ARTICLE_URL + "101"]
+    expected_path = os.path.join(pjt_home_path, 'data', 'thelec_display_articles.json')
+    assert mock_write_json.call_args.args[0] == expected_path
+    assert idxnos(mock_write_json.call_args.args[1]) == [101]
+    assert result.section_en == "display"
+    assert result.file_name == "thelec_display_articles.json"
+    assert result.article_count == 1
+
 def test_main_raises_for_removed_automotive_section(mocker, mock_get, mock_user_agent):
     """자동차는 디일렉에 없는 섹션이라 요청도 파일 쓰기도 없이 KeyError 를 올린다."""
     mock_write_json = mocker.patch('src.services.news_crawler_common.write_json_atomic')
@@ -914,13 +956,21 @@ def test_main_writes_empty_file_when_first_list_page_fails(mock_get, capture_sav
 
 # --- 다른 섹션의 기사 ---
 
-SITE_TITLES = {"반도체": SEMI_TITLE, "배터리": "배터리 < 기사목록 - 디일렉(THE ELEC)", "방산에너지": DEFENSE_TITLE}
+SITE_TITLES = {
+    "반도체": SEMI_TITLE,
+    "배터리": "배터리 < 기사목록 - 디일렉(THE ELEC)",
+    "방산에너지": DEFENSE_TITLE,
+    "소재장비": "소재장비 < 기사목록 - 디일렉(THE ELEC)",
+    "디스플레이": "디스플레이 < 기사목록 - 디일렉(THE ELEC)",
+}
 
 @pytest.mark.parametrize("section, code, file_name", [
     ("반도체", "S1N2", "thelec_semiconductor_articles.json"),
     ("배터리", "S1N9", "thelec_battery_articles.json"),
     ("방산에너지", "S1N6", "thelec_defense_energy_articles.json"),
-], ids=["semiconductor", "battery", "defense_energy"])
+    ("소재장비", "S1N3", "thelec_materials_equipment_articles.json"),
+    ("디스플레이", "S1N4", "thelec_display_articles.json"),
+], ids=["semiconductor", "battery", "defense_energy", "materials_equipment", "display"])
 def test_main_accepts_only_its_own_section(mock_get, capture_saved, crawler_log, section, code, file_name):
     """섹션마다 정해진 주소를 읽어 정해진 파일에 쓰고, 사이트 표기의 그 섹션 화면만 받는다."""
     def fake_get(url, **kwargs):
@@ -992,9 +1042,9 @@ def _run_as_script(monkeypatch, capsys, section):
     assert exc_info.value.code == 2
     return capsys.readouterr().err
 
-def test_thelec_cli_accepts_three_sections(monkeypatch, capsys):
-    """디일렉 CLI 의 argparse 는 세 섹션(반도체·배터리·방산에너지)을 모두 받는다."""
-    sections = ["반도체", "배터리", "방산에너지"]
+def test_thelec_cli_accepts_five_sections(monkeypatch, capsys):
+    """디일렉 CLI 의 argparse 는 다섯 섹션(반도체·배터리·방산에너지·소재장비·디스플레이)을 모두 받는다."""
+    sections = ["반도체", "배터리", "방산에너지", "소재장비", "디스플레이"]
     for section in sections:
         error = _run_as_script(monkeypatch, capsys, section)
         assert "잘못된 날짜 형식" in error and "invalid choice" not in error
@@ -1003,19 +1053,139 @@ def test_script_rejects_removed_automotive_section(monkeypatch, capsys):
     """자동차는 명령줄에서도 받지 않는다."""
     assert "invalid choice" in _run_as_script(monkeypatch, capsys, "자동차")
 
-# --- 개발 VM 요청 대기는 ZDNet·ETNews 만 (디일렉은 쉬지 않는다) ---
+# --- 개발 VM 요청 대기 ---
 
-def test_thelec_requests_do_not_wait_even_when_request_delay_is_on(monkeypatch, mock_get, mock_sleep, ranged_crawler):
-    """요청 대기를 켜도 디일렉은 목록·기사 요청 앞에서 쉬지 않는다."""
-    monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", "on")
-    mock_get.side_effect = [make_response(list_page(list_item(101))), make_response(list_page(list_item(102, OUT_OF_RANGE))),
-                            make_response("<div></div>")]
+DELAY_LOG = "개발 VM 요청 대기: 요청마다 3~5초를 쉽니다 (NEWS_CRAWLER_REQUEST_DELAY 로 끌 수 있음)"
+
+@pytest.fixture
+def dev_vm(tmp_path, monkeypatch):
+    """제품 이름이 GCE 이고 Cloud Run 표지와 대기 설정이 없는 장비(자동 판정으로 대기가 켜지는 개발 VM)"""
+    path = tmp_path / "product_name"
+    path.write_text("Google Compute Engine\n", encoding="utf-8")
+    monkeypatch.setattr(news_crawler_common, "GCE_PRODUCT_NAME_FILE", str(path))
+    for name in ("K_SERVICE", "CLOUD_RUN_JOB", "NEWS_CRAWLER_REQUEST_DELAY"):
+        monkeypatch.delenv(name, raising=False)
+
+@pytest.fixture
+def delays(mocker):
+    """무작위 대기 시간 대역. 뽑을 때마다 3.01, 3.02, ... 로 달라진다."""
+    values = [round(3 + i / 100, 2) for i in range(1, 21)]
+    mocker.patch('src.services.news_crawler_common.random.uniform', side_effect=values)
+    return values
+
+def test_each_request_waits_just_before_it_on_dev_vm(mock_get, mock_sleep, ranged_crawler, dev_vm, delays):
+    """목록 쪽 요청과 기사 요청마다 요청 직전에 새로 뽑은 시간만큼 한 번 쉰다."""
+    pages = {
+        BASE_URL + "&page=1": list_page(list_item(101)),
+        BASE_URL + "&page=2": list_page(list_item(102, OUT_OF_RANGE)),
+        ARTICLE_URL + "101": DESKTOP_ARTICLE_HTML,
+    }
+    events = []
+    mock_sleep.side_effect = lambda seconds: events.append(("sleep", seconds))
+
+    def fake_get(url, **kwargs):
+        events.append(("get", url))
+        return make_response(pages[url])
+
+    mock_get.side_effect = fake_get
 
     ranged_crawler.fetch_articles()
     ranged_crawler.fetch_article_content(ARTICLE_URL + "101")
+    ranged_crawler.fetch_article_content(ARTICLE_URL + "101")
+
+    urls = [BASE_URL + "&page=1", BASE_URL + "&page=2", ARTICLE_URL + "101", ARTICLE_URL + "101"]
+    assert events == [event for delay, url in zip(delays, urls) for event in (("sleep", delay), ("get", url))]
+
+@pytest.mark.parametrize("fetch", [
+    lambda crawler: crawler.fetch_articles(pages=1),
+    lambda crawler: crawler.fetch_article_content(ARTICLE_URL + "101"),
+], ids=["list", "article"])
+def test_retry_adds_no_request_delay_on_dev_vm(mock_get, mock_sleep, ranged_crawler, dev_vm, delays, fetch):
+    """재시도에는 요청 대기를 더하지 않는다. 첫 요청 전에 한 번 쉰 뒤에는 재시도의 2초·4초만 쉰다."""
+    mock_get.side_effect = connection_errors(2) + [make_response(list_page(list_item(101)))]
+
+    fetch(ranged_crawler)
 
     assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(delays[0]), call(2), call(4)]
+
+def test_blocked_article_does_not_wait_on_dev_vm(mock_get, mock_sleep, crawler, dev_vm, delays):
+    """연속 실패로 차단된 뒤의 기사는 요청도 대기도 없이 실패 문구를 돌려준다."""
+    mock_get.side_effect = connection_errors(9)
+    for i in range(3):
+        crawler.fetch_article_content(ARTICLE_URL + str(i))
+    assert mock_sleep.call_count == 9   # 기사마다 요청 대기 1번 + 재시도 대기 2번
+    mock_sleep.reset_mock()
+
+    assert crawler.fetch_article_content(ARTICLE_URL + "3") == SKIPPED_TEXT
+
     mock_sleep.assert_not_called()
+    assert mock_get.call_count == 9
+
+def test_main_logs_request_delay_once_on_dev_vm(mock_get, mock_sleep, run_main, crawler_log, dev_vm, delays):
+    """main 한 번(섹션 하나)에 대기 안내는 INFO 로 한 번 남고, 대기 횟수는 요청 수와 같다."""
+    list_url = LIST_URL.format("S1N2")
+    pages = {
+        list_url + "&page=1": list_page(list_item(101), list_item(102)),
+        list_url + "&page=2": list_page(list_item(103, OUT_OF_RANGE)),
+        ARTICLE_URL + "101": DESKTOP_ARTICLE_HTML,
+        ARTICLE_URL + "102": DESKTOP_ARTICLE_HTML,
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    assert idxnos(run_main()) == [101, 102]
+
+    assert mock_get.call_count == 4
+    assert mock_sleep.call_args_list == [call(delay) for delay in delays[:4]]
+    assert [(r.levelname, r.getMessage()) for r in crawler_log.records if "요청 대기" in r.getMessage()] == [
+        ("INFO", DELAY_LOG)]
+
+@pytest.mark.parametrize("env", [
+    {"NEWS_CRAWLER_REQUEST_DELAY": "off"},
+    {"K_SERVICE": "tech-news"},
+    {"CLOUD_RUN_JOB": "tech-news-job"},
+], ids=["off", "cloud_run_service", "cloud_run_job"])
+def test_main_without_delay_keeps_sleeps_and_logs(mock_get, mock_sleep, run_main, crawler_log, dev_vm, monkeypatch, env):
+    """대기가 꺼진 장비(운영)에서는 쉬는 시간이 재시도 2초뿐이고, 로그가 대기를 넣기 전과 한 줄도 다르지 않다."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    list_url = LIST_URL.format("S1N2")
+    article_url = ARTICLE_URL + "101"
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101))),
+        make_response(list_page(list_item(102, OUT_OF_RANGE))),
+        make_response(status_code=503),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    assert idxnos(run_main()) == [101]
+
+    assert requested_urls(mock_get) == [list_url + "&page=1", list_url + "&page=2", article_url, article_url]
+    assert mock_sleep.call_args_list == [call(2)]
+    assert [(r.levelname, r.getMessage()) for r in crawler_log.records] == [
+        ("INFO", f"ThelecNewsCrawler initialized for base URL: {list_url}"),
+        ("INFO", "Target section: 반도체"),
+        ("INFO", "start_date=> 2026-12-22 00:00:00+00:00"),
+        ("INFO", "end_date=> 2026-12-25 00:00:00+00:00"),
+        ("INFO", f"--- Fetching recent semiconductor articles from {list_url} ---"),
+        ("INFO", f"Fetching articles from {list_url}"),
+        ("INFO", "Filtering for section: 반도체 published from 2026-12-22 to 2026-12-25"),
+        ("INFO", f"Fetching page 1: {list_url}&page=1"),
+        ("INFO", "Found target section article: 지어낸 기사 제목 101"),
+        ("INFO", f"Fetching page 2: {list_url}&page=2"),
+        ("INFO", "Found 1 unique articles in target section"),
+        ("INFO", "Found 1 recent semiconductor articles."),
+        ("INFO", "\n--- Article 1 ---"),
+        ("INFO", "Title: 지어낸 기사 제목 101"),
+        ("INFO", f"URL: {article_url}"),
+        ("INFO", "Published Date: 2026-12-24"),
+        ("INFO", f"Fetching content for article: {article_url}"),
+        ("WARNING", f"Request attempt 1/3 failed for {article_url}: HTTP 503. Retrying in 2s..."),
+        ("INFO", f"Successfully fetched content for {article_url}"),
+        ("INFO", f"Content Snippet (first 100 chars): {ARTICLE_TEXT[:100]}..."),
+        ("INFO", "Articles saved to thelec_semiconductor_articles.json"),
+        ("INFO", "[수집 집계] thelec_semiconductor_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건"),
+    ]
 
 
 # --- F4-1: 디일렉 작성·수정 시각 추출(회원 전용 포함) 및 폴백 ---

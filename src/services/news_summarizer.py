@@ -132,11 +132,12 @@ LOG_TITLE_MAX_LENGTH = 30
 # summarize_news() 가 실패 시 돌려주는 문구의 접두어. 요약이 성공했는지 판별할 때 쓰므로 summarize_news() 의 실패 문구와 같아야 한다.
 SUMMARY_FAILURE_PREFIX = "요약 실패:"
 
-# 요약 대상 섹션({섹션}_articles.json). run_news_batch() 가 수집하는 10개 섹션이고 순서도 수집 순서와 같다.
+# 요약 대상 섹션({섹션}_articles.json). run_news_batch() 가 수집하는 12개 섹션이고 순서도 수집 순서와 같다.
 # 순서는 섹션끼리 URL 이 겹칠 때 어느 항목을 남길지(먼저 나온 것)만 정한다. 결과 파일은 정렬해서 저장한다.
 NEWS_SOURCE_LIST = [
     'zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
     'thelec_semiconductor', 'thelec_battery', 'thelec_defense_energy',
+    'thelec_materials_equipment', 'thelec_display',
     'etnews_electronics', 'etnews_software', 'etnews_it',
 ]
 
@@ -449,7 +450,7 @@ def main(
     :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
     :param client: 선택적 GeminiClient 또는 raw genai.Client 주입 객체. None 이면 지연 초기화합니다.
     :param str | None data_dir: 기사 JSON 입력 및 summarized_news.json 출력 디렉토리 (None 이면 {pjt_home_path}/data)
-    :param list[str] | tuple[str, ...] | None sources: 요약 대상 섹션 목록 (None 이면 NEWS_SOURCE_LIST 10개 전체)
+    :param list[str] | tuple[str, ...] | None sources: 요약 대상 섹션 목록 (None 이면 NEWS_SOURCE_LIST 12개 전체)
     :param bool upload_gcs: True 면 summarized_news.json 을 GCS 에 업로드하고 반환 코드를 검증합니다.
     :return: SummaryRunResult 요약 집계·출력 경로·누락 섹션·요약 실패 URL·중단 상태 결과 객체
     """
