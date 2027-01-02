@@ -63,6 +63,22 @@ CLOUD_RUN_ENVS = ("K_SERVICE", "CLOUD_RUN_JOB")
 BLOCK_TAGS = {'p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
               'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre', 'br', 'hr'}
 
+# 크롤러(news_crawler_*.py)의 fetch_article_content() / fetch_article_detail() 이 본문을 받지 못했을 때
+# 본문 대신 돌려주는 실패 문구. 접두어 뒤에는 예외 메시지가 붙는다.
+CONTENT_FAILURE_TEXTS = (
+    "타임아웃으로 기사 내용을 찾을 수 없습니다.",
+    "요청 오류로 기사 내용을 찾을 수 없습니다.",
+    "기사 내용을 찾을 수 없습니다.",
+    "Content not found.",
+    "Content not found. (request fail!!)",
+)
+CONTENT_FAILURE_PREFIXES = ("네트워크 오류:", "파싱 오류:")
+
+# 목록 수집 단계에서 포착하는 구조 이상·요청 실패 코드
+LIST_ANOMALY_FETCH_FAILED = "list_fetch_failed"
+LIST_ANOMALY_CONTAINER_MISSING = "list_container_missing"
+LIST_ANOMALY_SECTION_MISMATCH = "section_mismatch"
+
 # 기사 작성·수정 시각 정규화 기준 (naive 원천 시각은 국내 언론사 KST +09:00 으로 해석 후 UTC +00:00 으로 변환)
 KST_OFFSET = dt.timezone(dt.timedelta(hours=9))
 UTC_OFFSET = dt.timezone.utc
@@ -510,6 +526,49 @@ def extract_article_timestamps(
     return ArticleTimestamps(published_at=published_at, modified_at=modified_at)
 
 
+def has_usable_content(content) -> bool:
+    """
+    기사 본문을 사용할 수 있으면 True 를 돌려줍니다.
+    문자열이 아니거나, 비어 있거나, 크롤러의 수집 실패 문구이면 False 입니다.
+    CONTENT_FAILURE_TEXTS 는 전체가 같을 때만 실패로 봅니다(본문 중간에 같은 문장이 있는 기사는 정상).
+    """
+    if not isinstance(content, str):
+        return False
+    text = content.strip()
+    if not text or text in CONTENT_FAILURE_TEXTS:
+        return False
+    return not text.startswith(CONTENT_FAILURE_PREFIXES)
+
+
+def count_content_issues(articles: list[dict]) -> tuple[int, int]:
+    """
+    기사 목록에서 (빈 본문 건수, 수집 실패 문구 건수)를 분리해 돌려줍니다.
+    - empty_count: content 가 문자열이 아니거나 공백뿐인 기사 수 (예: 디일렉 회원 전용 기사)
+    - failure_text_count: 비어 있지 않으나 has_usable_content() 가 False 인 수집 실패 문구 기사 수
+    """
+    empty_count = 0
+    failure_text_count = 0
+    for article in articles:
+        raw = article.get("content")
+        if not isinstance(raw, str) or not raw.strip():
+            empty_count += 1
+        elif not has_usable_content(raw):
+            failure_text_count += 1
+    return empty_count, failure_text_count
+
+
+def extract_crawler_signals(crawler) -> tuple[bool, str]:
+    """
+    크롤러 인스턴스에서 (guard_blocked, list_anomaly) 이상 신호를 안전하게 추출합니다.
+    단위 테스트의 MagicMock 대역이 truthy 속성을 돌려주더라도 실제 bool/str 값만 채택합니다.
+    """
+    raw_guard = getattr(crawler, "_guard", None)
+    guard_blocked = bool(raw_guard.blocked) if isinstance(getattr(raw_guard, "blocked", None), bool) else False
+    raw_anomaly = getattr(crawler, "last_list_anomaly", "")
+    list_anomaly = raw_anomaly if isinstance(raw_anomaly, str) else ""
+    return guard_blocked, list_anomaly
+
+
 @dataclass(frozen=True)
 class SectionCollectResult:
     """단일 섹션 크롤링 실행 결과를 호출자에게 전달하는 불변 결과 객체."""
@@ -521,6 +580,13 @@ class SectionCollectResult:
     file_path: str
     article_count: int
     empty_content_count: int
+    content_failure_count: int = 0
+    guard_blocked: bool = False
+    list_anomaly: str = ""
+
+    @property
+    def unusable_content_count(self) -> int:
+        return self.empty_content_count + self.content_failure_count
 
 
 def write_json_atomic(file_path: str, data, indent: int = 2) -> None:

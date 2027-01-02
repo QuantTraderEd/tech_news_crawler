@@ -316,6 +316,7 @@ def test_main_does_not_exit_when_list_page_times_out(mock_get, mock_user_agent, 
         file_path=str(saved_path),
         article_count=0,
         empty_content_count=0,
+        list_anomaly=news_crawler_common.LIST_ANOMALY_FETCH_FAILED,
     )
 
 # --- Test Cases for main Function ---
@@ -1564,3 +1565,86 @@ def test_fetch_article_detail_dom_fallback_and_main_request_failure_preserves_li
     assert saved[1]["published_at"] == "2026-12-23T08:10:00+00:00"
     assert saved[1]["modified_at"] is None
     assert saved[1]["content"] == "타임아웃으로 기사 내용을 찾을 수 없습니다."
+
+
+# --- F1-2: ZDNet 목록 이상 · 본문 실패 문구 · 연속 실패 차단 계측 ---
+
+def test_main_reports_list_container_missing_and_resets_between_fetches(mock_get, mock_user_agent, ranged_crawler, tmp_path):
+    """1쪽에서 newsPost/sub_news 를 못 찾으면 list_container_missing 을 기록하고, 다음 정상 수집 시 초기화된다."""
+    mock_get.return_value = make_response("<html><body><div class='changed'>empty</div></body></html>")
+    result = zdnet_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 0
+    assert result.guard_blocked is False
+    assert result.list_anomaly == news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
+
+    # 같은 크롤러 인스턴스: 1쪽 컨테이너 누락 -> 다음 호출 정상(2쪽 비어 있음) 시 list_anomaly 리셋
+    mock_get.side_effect = [make_response("<html><body></body></html>")]
+    assert ranged_crawler.fetch_articles() == []
+    assert ranged_crawler.last_list_anomaly == news_crawler_common.LIST_ANOMALY_CONTAINER_MISSING
+
+    mock_get.side_effect = [
+        make_response(list_page(news_post(101))),
+        make_response("<html><body></body></html>"),
+    ]
+    assert article_nos(ranged_crawler.fetch_articles()) == [101]
+    assert ranged_crawler.last_list_anomaly == ""
+
+
+def test_main_out_of_range_zero_articles_has_no_list_anomaly(mock_get, mock_user_agent, tmp_path):
+    """목록 컨테이너는 정상이지만 기간 내 기사가 0건이면 list_anomaly 는 빈 문자열이다."""
+    mock_get.return_value = make_response(list_page(news_post(101, OUT_OF_RANGE)))
+
+    result = zdnet_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 0
+    assert result.list_anomaly == ""
+
+
+def test_main_counts_content_failure_when_body_selector_missing(mock_get, mock_user_agent, crawler_log, tmp_path):
+    """본문 셀렉터 미발견('기사 내용을 찾을 수 없습니다.')은 empty_content_count 가 아니라 content_failure_count 로 집계된다."""
+    pages = {
+        BASE_URL: list_page(news_post(101), news_post(102)),
+        BASE_URL + "&page=2": list_page(news_post(103, OUT_OF_RANGE)),
+        VIEW_URL + "101": DESKTOP_ARTICLE_HTML,
+        VIEW_URL + "102": "<html><body><div class='renamed_body'><p>본문</p></div></body></html>",
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    result = zdnet_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 2
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 1
+    assert result.unusable_content_count == 1
+    assert result.guard_blocked is False
+    assert result.list_anomaly == ""
+    assert "[수집 집계] zdnet_semiconductor_articles.json: 기간 내 기사 2건, 본문 빈 기사 0건" in messages(
+        crawler_log, "INFO"
+    )
+
+
+def test_main_reports_guard_blocked_after_consecutive_detail_failures(mock_get, mock_user_agent, tmp_path):
+    """상세 요청 3연속 실패로 FailureGuard 가 차단되면 guard_blocked=True 와 content_failure_count 를 반환한다."""
+    first_page = list_page(news_post(101), news_post(102), news_post(103), news_post(104))
+    second_page = list_page(news_post(105, OUT_OF_RANGE))
+
+    def fake_get(url, **kwargs):
+        if url == BASE_URL:
+            return make_response(first_page)
+        if url == BASE_URL + "&page=2":
+            return make_response(second_page)
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    result = zdnet_main(target_section="반도체", base_ymd="20261224", data_dir=str(tmp_path))
+
+    assert result.article_count == 4
+    assert result.empty_content_count == 0
+    assert result.content_failure_count == 4
+    assert result.unusable_content_count == 4
+    assert result.guard_blocked is True
+    assert result.list_anomaly == ""
