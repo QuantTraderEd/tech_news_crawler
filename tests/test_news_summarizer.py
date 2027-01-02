@@ -604,11 +604,12 @@ def test_log_and_result_use_same_description(sdk_news, caplog, respond):
 
 # --- main(): 요약 완료 로그, 요약 전문 로그 레벨, 저장 JSON ---
 #
-# main() 은 {pjt_home_path}/data/<뉴스소스>_articles.json 10개를 읽고 {pjt_home_path}/data/summarized_news.json 을 쓴다.
+# main() 은 {pjt_home_path}/data/<뉴스소스>_articles.json 12개를 읽고 {pjt_home_path}/data/summarized_news.json 을 쓴다.
 # 저장소의 data/ 를 건드리지 않도록 news_summarizer.pjt_home_path 를 tmp_path 로 바꾸고, GCS 내려받기·업로드는 대역으로 바꾼다.
 
 NEWS_SOURCES = ['zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
                 'thelec_semiconductor', 'thelec_battery', 'thelec_defense_energy',
+                'thelec_materials_equipment', 'thelec_display',
                 'etnews_electronics', 'etnews_software', 'etnews_it']
 SUMMARY_FAILURE_PREFIX = "요약 실패:"  # news_summarizer.SUMMARY_FAILURE_PREFIX 를 쓰지 않고 따로 적어, 한쪽만 바뀌면 잡는다
 
@@ -655,7 +656,7 @@ def reuse_source(mocker):
 @pytest.fixture
 def main_env(tmp_path, monkeypatch, mocker, reuse_source):
     """
-    main() 실행 환경: pjt_home_path 를 tmp_path 로 바꾸고 data/ 에 빈 기사 파일 10개를 만든다.
+    main() 실행 환경: pjt_home_path 를 tmp_path 로 바꾸고 data/ 에 빈 기사 파일 12개를 만든다.
     GCS 내려받기는 reuse_source 대역이 받는다(기본은 재사용 원본 없음). 원본을 넣을 테스트는 reuse_source 도 함께 받는다.
     반환값: (기사 파일 채우는 함수 set_articles(소스명, 기사 목록), 요약 JSON 경로, GCS 업로드 대역)
     """
@@ -1498,10 +1499,106 @@ def test_summarize_articles_calls_summarize_news(mocker, injected):
     assert results == [_result("기사", ARTICLE_URL)]
 
 
-# --- main(): 요약 대상 10개 섹션, 섹션 간 중복 제거, 집계 로그 ---
+# --- main(): 요약 대상 12개 섹션, 섹션 간 중복 제거, 집계 로그 ---
 
-def test_news_source_list_is_ten_sections_in_collection_order():
+def test_news_source_list_is_twelve_sections_in_collection_order():
     assert news_summarizer.NEWS_SOURCE_LIST == NEWS_SOURCES
+    assert len(news_summarizer.NEWS_SOURCE_LIST) == 12
+
+
+def test_main_summarizes_thelec_materials_equipment_and_display_sections(main_env, mock_models):
+    """소재장비·디스플레이 2개 섹션 파일에만 있는 기사가 정상 요약되어 6키 스키마·(date, url) 역순으로 저장된다."""
+    set_articles, output_path, upload = main_env
+    set_articles("thelec_materials_equipment", [
+        {
+            "id": "https://www.thelec.kr/news/articleView.html?idxno=40101",
+            "title": "소재장비 기사 A",
+            "url": "https://www.thelec.kr/news/articleView.html?idxno=40101",
+            "published_date": "2026-12-29",
+            "published_at": "2026-12-29T07:00:00+00:00",
+            "modified_at": None,
+            "content": "소재장비 본문 A",
+        },
+        {
+            "id": "https://www.thelec.kr/news/articleView.html?idxno=40102",
+            "title": "소재장비 기사 B",
+            "url": "https://www.thelec.kr/news/articleView.html?idxno=40102",
+            "published_date": "2026-12-30",
+            "published_at": "2026-12-30T01:00:00+00:00",
+            "modified_at": "2026-12-30T02:00:00+00:00",
+            "content": "소재장비 본문 B",
+        },
+    ])
+    set_articles("thelec_display", [
+        {
+            "id": "https://www.thelec.kr/news/articleView.html?idxno=40201",
+            "title": "디스플레이 기사 C",
+            "url": "https://www.thelec.kr/news/articleView.html?idxno=40201",
+            "published_date": "2026-12-30",
+            "published_at": "2026-12-30T03:00:00+00:00",
+            "modified_at": None,
+            "content": "디스플레이 본문 C",
+        },
+    ])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main("20261230")
+
+    assert mock_models.generate_content.call_count == 3
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    assert all(set(item) == {"title", "date", "published_at", "modified_at", "url", "summary"} for item in saved)
+    assert saved == [
+        _result(
+            "디스플레이 기사 C",
+            "https://www.thelec.kr/news/articleView.html?idxno=40201",
+            BULLET_SUMMARY,
+            date="2026-12-30",
+            published_at="2026-12-30T03:00:00+00:00",
+            modified_at=None,
+        ),
+        _result(
+            "소재장비 기사 B",
+            "https://www.thelec.kr/news/articleView.html?idxno=40102",
+            BULLET_SUMMARY,
+            date="2026-12-30",
+            published_at="2026-12-30T01:00:00+00:00",
+            modified_at="2026-12-30T02:00:00+00:00",
+        ),
+        _result(
+            "소재장비 기사 A",
+            "https://www.thelec.kr/news/articleView.html?idxno=40101",
+            BULLET_SUMMARY,
+            date="2026-12-29",
+            published_at="2026-12-29T07:00:00+00:00",
+            modified_at=None,
+        ),
+    ]
+    sort_keys = [(item["date"], item["url"]) for item in saved]
+    assert sort_keys == sorted(sort_keys, reverse=True)
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20261230")
+
+
+@pytest.mark.parametrize("later_section", ["thelec_materials_equipment", "thelec_display"])
+def test_main_prefers_thelec_semiconductor_over_new_thelec_sections_on_duplicate_url(
+    main_env, mock_models, later_section
+):
+    """thelec_semiconductor 와 소재장비·디스플레이에 동일 URL 이 있으면 Gemini 를 1회만 호출하고 먼저 읽은 반도체 항목을 유지한다."""
+    set_articles, output_path, upload = main_env
+    shared_url = "https://www.thelec.kr/news/articleView.html?idxno=40001"
+    set_articles("thelec_semiconductor", [_article("반도체 섹션 제목", shared_url, published_date="2026-12-30")])
+    set_articles(later_section, [_article("신규 섹션 제목", shared_url, published_date="2026-12-30")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    result = news_summarizer.main("20261230")
+
+    assert mock_models.generate_content.call_count == 1
+    assert result.counts["read"] == 2
+    assert result.counts["summarized"] == 1
+    assert result.counts["duplicates"] == 1
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [
+        _result("반도체 섹션 제목", shared_url, date="2026-12-30")
+    ]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20261230")
 
 
 def test_main_summarizes_automotive_and_battery_sections(main_env, mock_models):
@@ -1535,7 +1632,13 @@ def test_main_does_not_read_removed_thelec_automotive_file(main_env, mock_models
     upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
 
 
-@pytest.mark.parametrize("missing", ["zdnet_semiconductor", "thelec_battery", "thelec_defense_energy"])
+@pytest.mark.parametrize("missing", [
+    "zdnet_semiconductor",
+    "thelec_battery",
+    "thelec_defense_energy",
+    "thelec_materials_equipment",
+    "thelec_display",
+])
 def test_main_skips_missing_article_file_with_warning_and_summarizes_remaining(main_env, mock_models, caplog, missing):
     """일부 섹션 기사 파일이 없더라도 WARNING 을 남기고 나머지 섹션을 요약·저장·업로드하며 missing_sources 에 기록한다."""
     set_articles, output_path, upload = main_env
